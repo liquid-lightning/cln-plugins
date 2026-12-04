@@ -1,6 +1,6 @@
-# pricer-plugin
+# pricetier-plugin
 
-`pricetiers-plugin` is a Core Lightning plugin that quotes prices for asset
+`pricetier-plugin` is a Core Lightning plugin that quotes prices for asset
 pairs. Given an asset and an amount, it returns low, medium and high
 price-ceiling tiers and the amount of the other asset each tier implies.
 

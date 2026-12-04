@@ -40,4 +40,4 @@ See each plugin's README for its requirements, options and RPC methods.
 
 ## Licence
 
-Each plugin is MIT licensed; see the `LICENSE` file in its directory.
+This repository is MIT licensed; see [`LICENSE`](LICENSE). Each plugin also carries a copy of the same licence in its directory.
