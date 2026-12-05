@@ -5,18 +5,21 @@ version: "3"
 #
 # The Rust crates build against the CLN fork's cln-plugin/cln-rpc crates, as
 # ember's CLN image does: `deps:lightning` fetches the fork at the commit
-# ember pins (infra/images/cln/Dockerfile's LIGHTNING_FORK_COMMIT) into
-# .ci/lightning. Set LIGHTNING_DIR to use a checkout of your own instead.
+# ci/lightning-fork.env pins into .ci/lightning. Set LIGHTNING_DIR to use a
+# checkout of your own instead.
 # Python checks run from a venv in .ci/venv (PYTHON picks the interpreter).
 #
 # Not here: the pytest suites that start lightningd and elementsd/anvil
 # (swap-plugin/tests, liquid-plugin's and evm-plugin's integration tests),
 # which need a build of the CLN fork; each plugin's run-tests.sh runs those.
+#
+# `image` builds a plugin's image as the Publish workflow does (no push).
+
+dotenv: [ci/lightning-fork.env]
 
 vars:
   CRATES: swap-plugin pricetier-plugin
-  LIGHTNING_FORK_REPO: https://github.com/MarkCherepovskyi/lightning.git
-  LIGHTNING_FORK_COMMIT: 5c8a82500d801fa19514595e62e1d5eb6bf80c9c
+  PLUGINS: swap-plugin pricetier-plugin liquid-plugin evm-plugin
   LIGHTNING_DIR:
     sh: echo "${LIGHTNING_DIR:-{{.ROOT_DIR}}/.ci/lightning}"
   PYTHON:
@@ -103,6 +106,25 @@ tasks:
     dir: evm-plugin
     cmds:
       - "'{{.VENV}}/bin/python' -m pytest -m 'not chain'"
+
+  # --- images (what the Publish workflow builds) ------------------------------
+
+  image:
+    desc: "Build one plugin's image locally, as Publish does, without pushing: task image PLUGIN=swap-plugin"
+    requires:
+      vars: [PLUGIN]
+    cmds:
+      - >-
+        docker build --platform linux/amd64 --target '{{.PLUGIN}}'
+        --build-arg LIGHTNING_FORK_REPO --build-arg LIGHTNING_FORK_COMMIT
+        -t 'cln-{{.PLUGIN}}:dev' .
+
+  images:
+    desc: Build every plugin's image locally (no push).
+    cmds:
+      - for: { var: PLUGINS }
+        task: image
+        vars: { PLUGIN: "{{.ITEM}}" }
 
   ci:
     desc: Run everything CI runs, in the same order, to reproduce a CI failure locally.

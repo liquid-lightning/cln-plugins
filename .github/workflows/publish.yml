@@ -1,0 +1,142 @@
+name: Publish images
+
+# Manual only: Actions tab -> "Publish images" -> "Run workflow". Pick the
+# branch/tag to build from in the dropdown and tick the plugins to publish:
+# each goes to its own image, <namespace>/cln-<plugin> (see the Dockerfile).
+# Needs repo secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (access token with
+# Read & Write); set the repo variable DOCKERHUB_NAMESPACE to push under an
+# org instead.
+on:
+  workflow_dispatch:
+    inputs:
+      swap-plugin:
+        description: "swap-plugin (assetswap-plugin)"
+        type: boolean
+        default: false
+      pricetier-plugin:
+        description: "pricetier-plugin (pricetiers-plugin)"
+        type: boolean
+        default: false
+      liquid-plugin:
+        description: "liquid-plugin (assetchan)"
+        type: boolean
+        default: false
+      evm-plugin:
+        description: "evm-plugin (evmbackend)"
+        type: boolean
+        default: false
+      tag:
+        description: "Extra image tag (e.g. 1.2.0). Leave empty for just :sha-<short> (+ :latest on main)."
+        required: false
+        default: ""
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Pick plugins
+    runs-on: ci-runners
+    outputs:
+      plugins: ${{ steps.pick.outputs.plugins }}
+    steps:
+      # The ticked plugins as a JSON list, for the matrix below.
+      - id: pick
+        env:
+          SWAP: ${{ inputs['swap-plugin'] }}
+          PRICETIER: ${{ inputs['pricetier-plugin'] }}
+          LIQUID: ${{ inputs['liquid-plugin'] }}
+          EVM: ${{ inputs['evm-plugin'] }}
+        run: |
+          plugins=
+          add() { [ "$1" = true ] && plugins="${plugins:+$plugins,}\"$2\""; return 0; }
+          add "$SWAP" swap-plugin
+          add "$PRICETIER" pricetier-plugin
+          add "$LIQUID" liquid-plugin
+          add "$EVM" evm-plugin
+          if [ -z "$plugins" ]; then
+            echo "::error::Tick at least one plugin to publish."
+            exit 1
+          fi
+          echo "Publishing: [$plugins]"
+          echo "plugins=[$plugins]" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish ${{ matrix.plugin }}
+    needs: plan
+    runs-on: ci-runners
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.plan.outputs.plugins) }}
+    env:
+      IMAGE: docker.io/${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/cln-${{ matrix.plugin }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # LIGHTNING_FORK_REPO/LIGHTNING_FORK_COMMIT: what the Rust plugins build
+      # against, and what every image says it is for (label below).
+      - name: Read the CLN fork pin
+        run: grep -E '^LIGHTNING_FORK_(REPO|COMMIT)=' ci/lightning-fork.env >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+          labels: |
+            org.opencontainers.image.title=cln-${{ matrix.plugin }}
+            org.opencontainers.image.licenses=MIT
+            io.liquid-lightning.lightning-fork.repo=${{ env.LIGHTNING_FORK_REPO }}
+            io.liquid-lightning.lightning-fork.commit=${{ env.LIGHTNING_FORK_COMMIT }}
+
+      # amd64 only: matches typical cluster nodes (as ember's publish.yml).
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.plugin }}
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            LIGHTNING_FORK_REPO=${{ env.LIGHTNING_FORK_REPO }}
+            LIGHTNING_FORK_COMMIT=${{ env.LIGHTNING_FORK_COMMIT }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Registry cache, not type=gha: uploads to GitHub's cache storage
+          # stall from the self-hosted runners.
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+
+      - name: Summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### cln-${{ matrix.plugin }}"
+            echo
+            echo "Built for the CLN fork at \`$LIGHTNING_FORK_COMMIT\`. Digest \`$DIGEST\`."
+            echo
+            echo '```'
+            printf '%s\n' "$TAGS"
+            echo '```'
+            echo
+            echo "In a node's Dockerfile:"
+            echo
+            echo '```dockerfile'
+            echo "COPY --from=$IMAGE@$DIGEST /plugins/ /usr/local/libexec/c-lightning/plugins/"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

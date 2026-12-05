@@ -1,0 +1,9 @@
+# Only what the Dockerfile copies matters; keep local build output, caches
+# and untracked lockfiles out of the context.
+.git
+.idea
+.ci
+.task
+**/target
+**/__pycache__
+**/Cargo.lock

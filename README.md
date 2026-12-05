@@ -53,6 +53,42 @@ The integration suites that start lightningd (swap-plugin's `tests/`, and what
 liquid-plugin's and evm-plugin's `run-tests.sh` run) need a build of the fork
 and are not part of CI.
 
+## Publishing
+
+Each plugin is published as a Docker image of its own that holds only the
+plugin's files, in `/plugins/`, laid out as they install into a lightningd
+plugin directory:
+
+| Image | `/plugins/` |
+|---|---|
+| `cln-swap-plugin` | `assetswap-plugin` |
+| `cln-pricetier-plugin` | `pricetiers-plugin` |
+| `cln-liquid-plugin` | `assetchan.py`, `elements.py`, `pset.py` |
+| `cln-evm-plugin` | `evmbackend.py`, `evmindex.py`, `evm.py`, `btc.py` |
+
+To publish, run the **Publish images** workflow from the Actions tab: pick
+the branch or tag to build, tick the plugins, and optionally give an extra
+tag (for example `1.2.0`). Every image also gets `:sha-<short>`, and
+`:latest` when built from `main`. It needs the repository secrets
+`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (an access token with Read & Write),
+and the variable `DOCKERHUB_NAMESPACE` to push under an organisation instead
+of that user.
+
+A node's Dockerfile takes a plugin from its image:
+
+```dockerfile
+COPY --from=<namespace>/cln-swap-plugin:1.2.0 /plugins/ /usr/local/libexec/c-lightning/plugins/
+```
+
+The images are for linux/amd64. The Rust binaries are built on Debian
+bookworm, so they need glibc 2.36 or later, against the Core Lightning fork at
+the commit in `ci/lightning-fork.env`; every image carries that commit in its
+`io.liquid-lightning.lightning-fork.commit` label. The Python plugins need
+`python3` and `pyln-client` on the node, and evm-plugin also `coincurve`.
+
+`task image PLUGIN=swap-plugin` (or `task images`) builds the images locally
+without pushing.
+
 ## Related repositories
 
 - [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) with the asset-channel core changes
