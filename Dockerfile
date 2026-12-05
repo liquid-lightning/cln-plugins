@@ -3,10 +3,10 @@
 # One image per plugin, each holding only that plugin's files in /plugins/,
 # laid out as they install into a lightningd plugin directory. The Publish
 # workflow (.github/workflows/publish.yml) builds the targets picked at the
-# bottom and pushes them to Docker Hub as cln-<target>; `task image
+# bottom and pushes them to ghcr.io/<owner>/cln-<target>; `task image
 # PLUGIN=<target>` builds one locally. Use one in a node's Dockerfile:
 #
-#   COPY --from=<namespace>/cln-swap-plugin:<tag> /plugins/ /usr/local/libexec/c-lightning/plugins/
+#   COPY --from=ghcr.io/liquid-lightning/cln-swap-plugin:<tag> /plugins/ /usr/local/libexec/c-lightning/plugins/
 #
 # The Rust plugins are built on Debian bookworm (glibc 2.36, as ember's CLN
 # image), for linux/amd64, against the CLN fork's cln-plugin/cln-rpc crates at

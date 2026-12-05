@@ -55,8 +55,8 @@ and are not part of CI.
 
 ## Publishing
 
-Each plugin is published as a Docker image of its own that holds only the
-plugin's files, in `/plugins/`, laid out as they install into a lightningd
+Each plugin is published to GitHub's container registry as an image of its
+own, `ghcr.io/liquid-lightning/cln-<plugin>`, that holds only the plugin's files, in `/plugins/`, laid out as they install into a lightningd
 plugin directory:
 
 | Image | `/plugins/` |
@@ -69,15 +69,16 @@ plugin directory:
 To publish, run the **Publish images** workflow from the Actions tab: pick
 the branch or tag to build, tick the plugins, and optionally give an extra
 tag (for example `1.2.0`). Every image also gets `:sha-<short>`, and
-`:latest` when built from `main`. It needs the repository secrets
-`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (an access token with Read & Write),
-and the variable `DOCKERHUB_NAMESPACE` to push under an organisation instead
-of that user.
+`:latest` when built from `main`. It needs no secrets: the workflow pushes
+with its own `GITHUB_TOKEN`, and each package is linked to this repository.
+A new package starts out private; to let node builds pull it without logging
+in, make it public once under the package's settings (Package settings →
+Change visibility).
 
 A node's Dockerfile takes a plugin from its image:
 
 ```dockerfile
-COPY --from=<namespace>/cln-swap-plugin:1.2.0 /plugins/ /usr/local/libexec/c-lightning/plugins/
+COPY --from=ghcr.io/liquid-lightning/cln-swap-plugin:1.2.0 /plugins/ /usr/local/libexec/c-lightning/plugins/
 ```
 
 The images are for linux/amd64. The Rust binaries are built on Debian

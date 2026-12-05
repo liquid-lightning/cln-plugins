@@ -2,10 +2,10 @@ name: Publish images
 
 # Manual only: Actions tab -> "Publish images" -> "Run workflow". Pick the
 # branch/tag to build from in the dropdown and tick the plugins to publish:
-# each goes to its own image, <namespace>/cln-<plugin> (see the Dockerfile).
-# Needs repo secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (access token with
-# Read & Write); set the repo variable DOCKERHUB_NAMESPACE to push under an
-# org instead.
+# each goes to its own image in GitHub's container registry,
+# ghcr.io/<owner>/cln-<plugin> (see the Dockerfile). No secrets: the job's
+# GITHUB_TOKEN pushes (permissions below), and each package is linked to
+# this repository by the image's org.opencontainers.image.source label.
 on:
   workflow_dispatch:
     inputs:
@@ -33,6 +33,10 @@ on:
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   plan:
@@ -72,7 +76,7 @@ jobs:
       matrix:
         plugin: ${{ fromJSON(needs.plan.outputs.plugins) }}
     env:
-      IMAGE: docker.io/${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}/cln-${{ matrix.plugin }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/cln-${{ matrix.plugin }}
     steps:
       - uses: actions/checkout@v4
 
@@ -85,8 +89,9 @@ jobs:
 
       - uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
         uses: docker/metadata-action@v5
@@ -98,6 +103,7 @@ jobs:
             type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
           labels: |
             org.opencontainers.image.title=cln-${{ matrix.plugin }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
             io.liquid-lightning.lightning-fork.repo=${{ env.LIGHTNING_FORK_REPO }}
             io.liquid-lightning.lightning-fork.commit=${{ env.LIGHTNING_FORK_COMMIT }}
