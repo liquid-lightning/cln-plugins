@@ -1,0 +1,113 @@
+version: "3"
+
+# Checks for the plugins in this repository: what CI runs (.github/workflows/
+# ci.yml), task by task, so `task ci` reproduces a CI failure locally.
+#
+# The Rust crates build against the CLN fork's cln-plugin/cln-rpc crates, as
+# ember's CLN image does: `deps:lightning` fetches the fork at the commit
+# ember pins (infra/images/cln/Dockerfile's LIGHTNING_FORK_COMMIT) into
+# .ci/lightning. Set LIGHTNING_DIR to use a checkout of your own instead.
+# Python checks run from a venv in .ci/venv (PYTHON picks the interpreter).
+#
+# Not here: the pytest suites that start lightningd and elementsd/anvil
+# (swap-plugin/tests, liquid-plugin's and evm-plugin's integration tests),
+# which need a build of the CLN fork; each plugin's run-tests.sh runs those.
+
+vars:
+  CRATES: swap-plugin pricetier-plugin
+  LIGHTNING_FORK_REPO: https://github.com/MarkCherepovskyi/lightning.git
+  LIGHTNING_FORK_COMMIT: 5c8a82500d801fa19514595e62e1d5eb6bf80c9c
+  LIGHTNING_DIR:
+    sh: echo "${LIGHTNING_DIR:-{{.ROOT_DIR}}/.ci/lightning}"
+  PYTHON:
+    sh: echo "${PYTHON:-python3}"
+  VENV: "{{.ROOT_DIR}}/.ci/venv"
+
+env:
+  LIGHTNING_DIR: "{{.LIGHTNING_DIR}}"
+
+tasks:
+  # --- dependencies -----------------------------------------------------------
+
+  deps:lightning:
+    desc: Fetch the CLN fork at the pinned commit into .ci/lightning (shallow, no submodules).
+    status:
+      - test "$(git -C '{{.LIGHTNING_DIR}}' rev-parse HEAD 2>/dev/null)" = "{{.LIGHTNING_FORK_COMMIT}}"
+    cmds:
+      - rm -rf '{{.LIGHTNING_DIR}}'
+      - git init -q '{{.LIGHTNING_DIR}}'
+      - git -C '{{.LIGHTNING_DIR}}' fetch -q --depth 1 '{{.LIGHTNING_FORK_REPO}}' '{{.LIGHTNING_FORK_COMMIT}}'
+      - git -C '{{.LIGHTNING_DIR}}' checkout -q FETCH_HEAD
+
+  deps:python:
+    desc: Create .ci/venv with the pinned CI tools (ci/requirements.txt).
+    sources:
+      - ci/requirements.txt
+    generates:
+      - .ci/venv/bin/python
+    cmds:
+      - "{{.PYTHON}} -m venv '{{.VENV}}'"
+      - "'{{.VENV}}/bin/pip' install -q -r ci/requirements.txt"
+
+  # --- checks (what CI runs) --------------------------------------------------
+
+  fmt:
+    desc: Format the Rust crates.
+    cmds:
+      - for crate in {{.CRATES}}; do cargo fmt --manifest-path "$crate/Cargo.toml"; done
+
+  fmt-check:
+    desc: Check formatting - rustfmt for Rust, flake8 (CLN's checks) for Python.
+    cmds:
+      - task: fmt-check:rust
+      - task: fmt-check:python
+
+  fmt-check:rust:
+    desc: rustfmt --check on every crate.
+    cmds:
+      - for crate in {{.CRATES}}; do cargo fmt --manifest-path "$crate/Cargo.toml" -- --check || exit 1; done
+
+  fmt-check:python:
+    desc: flake8 over every Python file (settings in .flake8).
+    deps: [deps:python]
+    cmds:
+      - "'{{.VENV}}/bin/flake8' ."
+
+  lint:
+    desc: Clippy on every crate and target, denying warnings.
+    deps: [deps:lightning]
+    cmds:
+      - for crate in {{.CRATES}}; do ci/cargo.sh "$crate" clippy --all-targets -- -D warnings || exit 1; done
+
+  build:
+    desc: Build every crate and target.
+    deps: [deps:lightning]
+    cmds:
+      - for crate in {{.CRATES}}; do ci/cargo.sh "$crate" build --all-targets || exit 1; done
+
+  test:
+    desc: Rust unit tests and evm-plugin's unit tests.
+    cmds:
+      - task: test:rust
+      - task: test:python
+
+  test:rust:
+    desc: cargo test on every crate.
+    deps: [deps:lightning]
+    cmds:
+      - for crate in {{.CRATES}}; do ci/cargo.sh "$crate" test || exit 1; done
+
+  test:python:
+    desc: evm-plugin's unit tests, but those needing Foundry and the contracts (marker `chain`).
+    deps: [deps:python]
+    dir: evm-plugin
+    cmds:
+      - "'{{.VENV}}/bin/python' -m pytest -m 'not chain'"
+
+  ci:
+    desc: Run everything CI runs, in the same order, to reproduce a CI failure locally.
+    cmds:
+      - task: fmt-check
+      - task: lint
+      - task: build
+      - task: test

@@ -1,0 +1,4 @@
+# Python tools and test dependencies for CI (`task ci`), pinned.
+flake8==7.5.0
+pytest==9.2.0
+coincurve==21.0.0

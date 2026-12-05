@@ -22,6 +22,7 @@ def test_keccak():
     assert evm.selector('transfer(address,uint256)').hex() == 'a9059cbb'
 
 
+@pytest.mark.chain
 def test_submit_calldata_against_cast():
     sig = 'submit(bytes,(uint64,bytes,uint32)[])'
     raw = bytes(range(100))

@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, build, test)
+    runs-on: ci-runners
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Self-hosted runners don't ship a C toolchain like GitHub-hosted ones do:
+      # rustc needs `cc` as the linker, and some crates build C code.
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config git
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Task
+        uses: arduino/setup-task@v2
+        with:
+          version: "3"
+
+      # No Swatinem/rust-cache: from the self-hosted runners its upload to
+      # GitHub's cache storage stalls at 0 bytes and hangs the job.
+
+      # The crates build against the CLN fork's crates, fetched at the commit
+      # the Taskfile pins (the one ember's CLN image builds them against).
+      - name: Fetch the CLN fork
+        run: task deps:lightning
+
+      # Mirrors `task ci` so a local run reproduces this exactly.
+      - name: Check formatting
+        run: task fmt-check:rust
+
+      - name: Lint
+        run: task lint
+
+      - name: Build
+        run: task build
+
+      - name: Test
+        run: task test:rust
+
+  python:
+    name: Python (flake8, unit tests)
+    runs-on: ci-runners
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3.12: coincurve (evm-plugin's secp256k1) has wheels for it.
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Task
+        uses: arduino/setup-task@v2
+        with:
+          version: "3"
+
+      - name: Install CI tools
+        run: task deps:python
+
+      # Mirrors `task ci` so a local run reproduces this exactly.
+      - name: Check formatting
+        run: task fmt-check:python
+
+      # evm-plugin's unit tests; not those needing Foundry and the contract
+      # sources (pytest marker `chain`), nor the suites that start lightningd.
+      - name: Test
+        run: task test:python

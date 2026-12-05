@@ -33,6 +33,13 @@ SUBMIT_SIG = 'submit(bytes,(uint64,bytes,uint32)[])'
 SUBMIT_TYPES = ['bytes', '(uint64,bytes,uint32)[]']
 
 
+def pytest_collection_modifyitems(items):
+    """Every test on anvil needs Foundry and the contracts: mark it `chain`."""
+    for item in items:
+        if 'anvil' in getattr(item, 'fixturenames', ()):
+            item.add_marker(pytest.mark.chain)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))

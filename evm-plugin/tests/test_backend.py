@@ -124,6 +124,7 @@ def _sol_errors():
     return out
 
 
+@pytest.mark.chain
 def test_selector_table_matches_errors_sol_and_abi():
     for sel, sig in eb.ERRORS.items():
         assert evm.selector(sig).hex() == sel, sig

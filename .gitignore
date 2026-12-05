@@ -1,0 +1,4 @@
+# Fetched and built by the Taskfile (deps:lightning, deps:python), and
+# its checksums.
+/.ci/
+/.task/

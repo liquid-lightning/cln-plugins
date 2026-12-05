@@ -1,0 +1,5 @@
+# Core Lightning's own flake8 checks (its Makefile's check-python-flake8),
+# on top of flake8's default ignore list.
+[flake8]
+extend-ignore = E501,E731,E741,W503,F541,E275
+exclude = .git,.idea,.ci,target,__pycache__
