@@ -109,8 +109,8 @@ def check_cln():
             chain.submit(d['tx'], d['height'])
         except Invalid as e2:
             check(False, '%s: chain replay: %s' % (where, e2.name))
-        print('  %-28s %-8s fee %-5d earliest %-4d %s' % (where, 'ok' if ok else err, fee or 0, e,
-                                                         'timelocked' if e > max(1, lo) else ''))
+        print('  %-28s %-8s fee %-5d earliest %-4d %s'
+              % (where, 'ok' if ok else err, fee or 0, e, 'timelocked' if e > max(1, lo) else ''))
     # 4.4: the exit output never became a UTXO, and was credited
     for name, chain in chains.items():
         check(sum(chain.withdrawable.values()) > 0, name + ': exit/fees credited')

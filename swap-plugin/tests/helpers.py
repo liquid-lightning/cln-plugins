@@ -81,8 +81,8 @@ def setup_swap_topology(node_factory, bitcoind, rate_ppm=DEFAULT_RATE_PPM,
     # -- exactly the "set deliberately, e.g. by the harness that also set
     # up the provider" case documented on quoteassetinvoice.
     l1_opts = {**(payer_opts or {}), 'plugin': [ASSETSWAP_PLUGIN, PRICETIERS_PLUGIN],
-              'pricetiers-pair': pair,
-              'assetswap-provider': l2.info['id']}
+               'pricetiers-pair': pair,
+               'assetswap-provider': l2.info['id']}
     l3_opts = {**(receiver_opts or {}), 'plugin': ASSETSWAP_PLUGIN}
     l1, l3 = node_factory.get_nodes(2, opts=[l1_opts, l3_opts])
 

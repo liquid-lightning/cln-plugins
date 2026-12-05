@@ -1146,8 +1146,8 @@ def synthetic(rng):
 
     # ---- offered HTLC
     off = wscript_htlc_offer(pub["local"], pub["remote"], ph, revh)
-    c = add("offered HTLC, revocation", "penalty-offered-htlc", one(off, 0xFFFFFFFD,
-                                                                   lambda s: [s(k["rev"]), pub["rev"]]))
+    c = add("offered HTLC, revocation", "penalty-offered-htlc",
+            one(off, 0xFFFFFFFD, lambda s: [s(k["rev"]), pub["rev"]]))
     t = c.tx.copy()
     t.wit[0][1] = pub["local"]
     nope("offered HTLC revocation: a key that is not the revocation key", (t, c.pv), c.height, ("BadWitness", 0))
@@ -1473,8 +1473,8 @@ def gen_synthetic(cases, bads, worst, deposit_vectors):
     emit("    function depositTx(uint256 i) internal pure returns (uint64 amount, bytes memory spk, bytes memory raw,"
          " bytes32 txid) {")
     for j, d in enumerate(deposit_vectors["txs"]):
-        emit("        if (i == %d) return (%d, %s, %s, 0x%s);" % (j, d["amount"], hexlit(d["spk"]), hexlit(d["raw"]),
-                                                              d["txid"].hex()))
+        emit("        if (i == %d) return (%d, %s, %s, 0x%s);"
+             % (j, d["amount"], hexlit(d["spk"]), hexlit(d["raw"]), d["txid"].hex()))
     emit('        revert("no such vector");\n    }\n')
     emit("    function depositSpend() internal pure returns (Case memory c) {")
     emit("        {")

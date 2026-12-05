@@ -368,8 +368,8 @@ OTHER_SCRIPTS = [
     ('p2sh', 'a914' + '22' * 20 + '87'), ('p2pkh', '76a914' + '33' * 20 + '88ac'), ('empty', ''),
     ('p2wpkh-19', '0013' + '44' * 19), ('p2wpkh-21', '0015' + '44' * 21), ('p2wsh-31', '001f' + '55' * 31),
     ('p2tr-31', '511f' + '66' * 31), ('p2tr-33', '5121' + '66' * 33), ('v2-32', '5220' + '77' * 32),
-    ('v1-20', '5114' + '88' * 20), ('v0-pushdata1', '004c20' + '99' * 32), ('bare-2of2', '5221' + '02' + '11' * 32
-                                                                           + '21' + '03' + '22' * 32 + '52ae'),
+    ('v1-20', '5114' + '88' * 20), ('v0-pushdata1', '004c20' + '99' * 32),
+    ('bare-2of2', '5221' + '02' + '11' * 32 + '21' + '03' + '22' * 32 + '52ae'),
 ]
 
 
@@ -691,7 +691,7 @@ def csv_variants(i, n, hi):
 
 
 def gen_synth(w, rng):
-    W, W2, T, T2 = K['wallet'], K['wallet2'], K['tr'], K['tr2']
+    W, W2, T = K['wallet'], K['wallet2'], K['tr']
     REV, DEL, RMT, LH, RH, ANC = K['rev'], K['delayed'], K['remote'], K['local_htlc'], K['remote_htlc'], K['anchor']
 
     # --- P2WPKH
@@ -772,8 +772,8 @@ def gen_synth(w, rng):
         ('maxmoney-each', 'InputsTooLarge', both(setv(0, amount=MAXM), setv(1, amount=MAXM))),
         ('maxmoney-split', True, both(setv(0, amount=MAXM - 1), setv(1, amount=1),
                                       sett(outs=[(MAXM, OUT1[1])]))),
-        ('outputs-sum-over-maxmoney', 'OutputsTooLarge', both(setv(0, amount=MAXM - 1), setv(1, amount=1),
-                                                             sett(outs=[(MAXM, OUT1[1]), (1, OUT2[1])]))),
+        ('outputs-sum-over-maxmoney', 'OutputsTooLarge',
+         both(setv(0, amount=MAXM - 1), setv(1, amount=1), sett(outs=[(MAXM, OUT1[1]), (1, OUT2[1])]))),
         ('second-input-p2tr', True, setv(1, t='tr', k=T, ht=0)),
         ('second-input-p2tr-single-no-output', 'SighashSingleNoOutput', setv(1, t='tr', k=T, ht=0x03)),
         ('second-input-p2tr-acp-single-no-output', 'SighashSingleNoOutput', setv(1, t='tr', k=T, ht=0x83)),
@@ -820,8 +820,8 @@ def gen_synth(w, rng):
     base = spec([inp('tr', k=T, ht=0), inp('wpkh', k=W, ht=1)], [OUT1])
     v = [
         ('other-amount-not-signed', 'BadSignature', sett(pv_post=lambda p: [p[0], dict(p[1], amount=p[1]['amount'] + 1)])),
-        ('tr-acp-other-amount', 'BadSignature', both(setv(0, ht=0x81),
-                                                    sett(pv_post=lambda p: [p[0], dict(p[1], amount=p[1]['amount'] + 1)]))),
+        ('tr-acp-other-amount', 'BadSignature',
+         both(setv(0, ht=0x81), sett(pv_post=lambda p: [p[0], dict(p[1], amount=p[1]['amount'] + 1)]))),
         ('tr-acp-wpkh-acp', True, both(setv(0, ht=0x81), setv(1, ht=0x81))),
         ('other-height-not-signed', True, sett(pv_post=lambda p: [p[0], dict(p[1], height=2)])),
         ('tr-empty-witness', 'BadWitness', setv(0, post=lambda wt: [])),
@@ -991,8 +991,8 @@ def gen_synth(w, rng):
         ('key-prefix-04', 'BadPubKey', setv(0, script=w_anchor(b'\x04' + ANC.pub[1:]))),
         ('key-prefix-05', 'BadPubKey', setv(0, script=w_anchor(b'\x05' + ANC.pub[1:]))),
         ('key-off-curve', 'BadPubKey', setv(0, script=w_anchor(offcurve_key()))),
-        ('key-off-curve-with-sig', 'BadPubKey', setv(0, script=w_anchor(offcurve_key()),
-                                                         items=[('sig', ANC, 1)], seq=0xffffffff)),
+        ('key-off-curve-with-sig', 'BadPubKey',
+         setv(0, script=w_anchor(offcurve_key()), items=[('sig', ANC, 1)], seq=0xffffffff)),
         ('no-items', 'StackUnderflow', setv(0, items=[])),
     ]
     run(w, 'anchor-nosig', base, v, rng)

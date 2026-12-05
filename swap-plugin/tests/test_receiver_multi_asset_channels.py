@@ -57,7 +57,7 @@ def setup_receiver_with_two_asset_channels(node_factory, bitcoind):
     sync_blockheight(bitcoind, [l1, l2, l3])
 
     return (l1, l2, l3, asset_a, asset_b, lbtc,
-           funding_a_l1l2, funding_a_l2l3, funding_b_l2l3)
+            funding_a_l1l2, funding_a_l2l3, funding_b_l2l3)
 
 
 def test_receiver_two_channels_payer_uses_non_requested_asset(node_factory, bitcoind):

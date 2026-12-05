@@ -1281,7 +1281,7 @@ def test_penalty_fee_cap_near_deadline(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
     opts = node_opts(bitcoind, asset)
     l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'watchtime-blocks': 30}, opts])
-    chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
+    open_asset_channel(bitcoind, l1, l2, asset)
     victim, bad = l1, l2
     # A wallet coin for each of its two sweeps.
     victim.fundwallet(10**6)
