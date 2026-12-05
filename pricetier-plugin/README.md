@@ -34,21 +34,24 @@ lightningd --plugin=/path/to/pricetiers-plugin \
 
 | Option | Meaning |
 |---|---|
-| `pricetiers-pair` | A quotable pair, as `from_asset:to_asset:rate_ppm:fee_base_msat`. `rate_ppm` is how many msat of `from_asset` are required per 1,000,000 msat of `to_asset` at the reference price. Repeatable. |
+| `pricetiers-pair` | A quotable pair, as `from_asset:to_asset:rate_ppm:fee_base_msat`. `rate_ppm` is how many msat of `from_asset` are required per 1,000,000 msat of `to_asset` at the reference price. Repeatable. Ignored when `pricetiers-ember-url` is set. |
+| `pricetiers-ember-url` | Base URL of an ember deployment's internal endpoint. When set, the pairs come only from its `GET /v1/price-pairs`, polled periodically and replacing the whole set each time. A failed poll keeps the last good set. Plain HTTP only. |
+| `pricetiers-ember-refresh-secs` | How often to poll `pricetiers-ember-url`, in seconds (default 30). |
 
 The plugin is dynamic, so it can be started and stopped with
 `lightning-cli plugin`.
 
 ## RPC
 
-`pricetiers to_asset to_amount_msat` finds the configured pair with that
-`to_asset` and returns:
+`pricetiers to_asset to_amount_msat [from_asset]` finds the configured pair
+from `from_asset` to `to_asset` (without `from_asset`, the first pair with that
+`to_asset`; several assets can pay for the same one) and returns:
 
 | Field | Meaning |
 |---|---|
 | `from_asset` | The asset the payer would pay in |
 | `rate_ppm`, `fee_base_msat` | The pair's configured rate and base fee |
-| `tiers` | The low, medium and high price ceilings and the `from_amount_msat` each implies |
+| `tiers` | The low, medium and high price ceilings (+1%, +3% and +6% over the reference rate) and the `from_amount_msat` each implies |
 
 ## Tests
 
