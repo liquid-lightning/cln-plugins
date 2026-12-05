@@ -19,8 +19,18 @@
 //! margins) isn't this plugin's job at all -- that's
 //! `plugins/pricetiers-plugin`'s, a separate, swappable policy plugin
 //! this one calls via a plain local RPC call (`protocol::fetch_price_tiers`).
+//!
+//! `assetswap-mode` (`config::Mode`) splits the two roles above so each
+//! only has the capability it actually needs: a `client` node (the
+//! default - every ordinary per-user node) gets the RPCs
+//! (`assetinvoice`/`quoteassetinvoice`/`payassetinvoice`/`assetbalances`)
+//! but `on_htlc_accepted` always passes a would-be leg-1 HTLC straight
+//! through; a `server` node (the shared swap-provider) gets the reverse -
+//! `on_htlc_accepted` actually settles leg 1, but every RPC above is
+//! refused. See `config::Mode`'s own doc comment.
 
 mod assetinvoice;
+mod balances;
 mod cltv;
 mod config;
 mod htlc;
@@ -57,6 +67,7 @@ async fn main() -> Result<(), Error> {
     // stoppable mid-swap -- `plugin stop` would make lightningd continue
     // the hook and fail leg 1 while leg 2 may still be in flight.
     let Some(plugin) = Builder::new(tokio::io::stdin(), tokio::io::stdout())
+        .option(config::OPT_MODE)
         .option(config::OPT_PROVIDER)
         .option(config::OPT_REMOTE)
         .option(config::OPT_SAFETY_BLOCKS)
@@ -88,11 +99,19 @@ async fn main() -> Result<(), Error> {
              don't directly hold (via a swap-provider node)",
             pay::payassetinvoice,
         )
+        .rpcmethod(
+            "assetbalances",
+            "List this node's channel balance per asset, including \
+             ordinary L-BTC channels under \"lbtc\"",
+            balances::assetbalances,
+        )
         .configure()
         .await?
     else {
         return Ok(());
     };
+
+    let mode = config::Mode::parse(&plugin.option(&config::OPT_MODE)?)?;
 
     let providers: Vec<PublicKey> = plugin
         .option_str("assetswap-provider")?
@@ -120,6 +139,7 @@ async fn main() -> Result<(), Error> {
         Ok(plugin.option_str(name)?.and_then(|v| v.as_i64()).unwrap_or(default))
     };
     let config = config::Config {
+        mode,
         providers,
         remotes,
         block_seconds,
@@ -148,7 +168,7 @@ async fn main() -> Result<(), Error> {
         log::warn!("assetswap: can't tell whether we're an important plugin ({e}): taking no new swaps");
         false
     });
-    if !provider {
+    if mode == config::Mode::Server && !provider {
         log::warn!(
             "assetswap: not started with important-plugin=: paying and settling earlier swaps \
              only, no new swaps as a provider (if this plugin died while holding a leg 1, \

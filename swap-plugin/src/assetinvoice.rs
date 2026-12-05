@@ -4,7 +4,7 @@
 
 use crate::cltv::block_seconds;
 use crate::protocol::{check_asset, is_asset_id};
-use crate::rpc::{new_rpc, param, rpc_path};
+use crate::rpc::{new_rpc, param, require_client_mode, rpc_path};
 use crate::State;
 use anyhow::{anyhow, Error};
 use base64::Engine as _;
@@ -75,6 +75,7 @@ pub(crate) async fn checked_wrapper(rpc: &mut ClnRpc, s: &str) -> Result<AssetIn
 }
 
 pub(crate) async fn assetinvoice(p: Plugin<State>, args: Value) -> Result<Value, Error> {
+    require_client_mode(&p, "assetinvoice")?;
     let amount_msat = param(&args, 0, "amount_msat")
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow!("Missing or invalid amount_msat"))?;

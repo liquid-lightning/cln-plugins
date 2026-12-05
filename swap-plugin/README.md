@@ -49,6 +49,7 @@ lightningd --plugin=/path/to/assetswap-plugin \
 
 | Option | Default | Meaning |
 |---|---|---|
+| `assetswap-mode` | client | `client`: create, quote and pay asset invoices, and read balances; leg-1 HTLCs pass straight through. `server`: the swap provider; it only settles leg 1 in its `htlc_accepted` hook and refuses every RPC below. |
 | `assetswap-provider` | none | Node id of a swap provider to send leg 1 to when an invoice cannot be paid directly. Repeatable; only the first is used. |
 | `assetswap-remote` | none | `asset:rpc-file`. A provider pays leg 2 in this asset from another node of its own, on another chain. Repeatable, one per asset. |
 | `assetswap-cltv-safety-blocks` | 18 | CLTV blocks a provider keeps as margin on leg 1 over leg 2's final CLTV. |
@@ -62,8 +63,11 @@ lightningd --plugin=/path/to/assetswap-plugin \
 | Method | What it does |
 |---|---|
 | `assetinvoice` | Creates an invoice and packages it with the asset it requires into one string |
-| `quoteassetinvoice` | Estimates what paying such a string would cost, from this node's own pricing plugin, without paying |
-| `payassetinvoice` | Pays such a string, through a swap provider if the payer does not hold the asset |
+| `quoteassetinvoice` | Estimates what paying such a string would cost, from this node's own pricing plugin, without paying; an optional `from_asset` picks the asset to pay in |
+| `payassetinvoice` | Pays such a string, through a swap provider if the payer does not hold the asset, and notes the asset it goes out in under `assetchan/pay/<payment_hash>` in the datastore |
+| `assetbalances` | Lists this node's balance in live channels per asset, ordinary L-BTC channels under `lbtc` |
+
+All four are client-only (`assetswap-mode=client`).
 
 ## Tests
 

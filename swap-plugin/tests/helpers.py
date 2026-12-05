@@ -14,7 +14,7 @@ ASSETSWAP_PLUGIN = os.path.join(os.getcwd(), 'target/debug/assetswap-plugin')
 PRICETIERS_PLUGIN = os.path.join(os.getcwd(), 'target/debug/pricetiers-plugin')
 
 # 1:1 reference rate between the two test assets by default, so tier
-# amounts are easy to reason about in assertions (medium tier = 2030/1000
+# amounts are easy to reason about in assertions (medium tier = 1030/1000
 # of that, per pricetiers-plugin's MARGINS).
 DEFAULT_RATE_PPM = 1_000_000
 DEFAULT_FEE_BASE_MSAT = 0
@@ -68,6 +68,10 @@ def setup_swap_topology(node_factory, bitcoind, rate_ppm=DEFAULT_RATE_PPM,
         **(provider_opts or {}),
         'plugin': [ASSETSWAP_PLUGIN, PRICETIERS_PLUGIN],
         'pricetiers-pair': pair,
+        # l2 is the swap provider: its on_htlc_accepted hook is what
+        # actually settles leg 1, which assetswap-mode gates to "server"
+        # only (default is "client" - see config::Mode).
+        'assetswap-mode': 'server',
     })
 
     # l1 also needs pricetiers-plugin with the SAME pair l2 (the provider)

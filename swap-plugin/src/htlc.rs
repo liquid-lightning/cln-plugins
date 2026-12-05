@@ -22,6 +22,7 @@
 //! in its `config` file), not `plugin start` (this plugin isn't dynamic).
 
 use crate::cltv::{block_seconds, giveup_margin, leg2_cltv_gate};
+use crate::config::Mode;
 use crate::protocol::{
     check_asset, decode_swap_metadata, fetch_price_tiers, is_asset_id, leg2_maxfee, quote_key, QuoteRecord,
     RECORD_VERSION,
@@ -331,6 +332,13 @@ fn is_inflight(p: &Plugin<State>, hash: &str) -> bool {
 }
 
 pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value, Error> {
+    // A client node never settles anyone's leg 1 - that's the shared
+    // swap-provider's job (assetswap-mode=server). Pass every HTLC
+    // straight through, same as a non-final or non-swap one below.
+    if p.state().config.mode != Mode::Server {
+        return Ok(json!({"result": "continue"}));
+    }
+
     // Only a final hop (no onion.short_channel_id, nor a blinded path's
     // next_node_id) can be a swap settlement: never second-guess an HTLC
     // we're meant to forward on.
@@ -479,10 +487,21 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     let Some(cost_msat) = to_amount_msat.checked_add(maxfee_msat) else {
         return Ok(fail_incorrect_details());
     };
-    let priced = match fetch_price_tiers(&mut rpc, &meta.to_asset, cost_msat).await {
+    // Leg 1 came in on this channel's asset, which is what the payer paid
+    // with: price the pair from it (several assets can pay for the same
+    // to_asset). listpeerchannels shows no asset for a channel in the
+    // native coin - "lbtc", as the rest of this plugin calls it.
+    let Ok(chan_asset) = channel_asset(&mut rpc, &scid).await else {
+        return Ok(fail_incorrect_details());
+    };
+    let from_asset = chan_asset.as_deref().unwrap_or("lbtc");
+    let priced = match fetch_price_tiers(&mut rpc, &meta.to_asset, Some(from_asset), cost_msat).await {
         Ok(p) => p,
         Err(e) => {
-            log::info!("assetswap: {payment_hash}: can't price leg 2 in {}: {e}: refused", meta.to_asset);
+            log::info!(
+                "assetswap: {payment_hash}: can't price leg 2 in {} paid in {from_asset}: {e}: refused",
+                meta.to_asset
+            );
             return Ok(fail_incorrect_details()); // not a pair we quote
         }
     };
@@ -498,11 +517,8 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
         return Ok(fail_incorrect_details()); // we'd lose money at our own current price
     }
 
-    // Leg 1 must have come in the asset we priced it in: listpeerchannels
-    // shows no asset for a channel in the native coin.
-    let Ok(chan_asset) = channel_asset(&mut rpc, &scid).await else {
-        return Ok(fail_incorrect_details());
-    };
+    // Belt and braces: the pair priced must be the one asked for, i.e.
+    // leg 1 really came in the asset we priced it in.
     let expected_chan_asset = is_asset_id(&priced.from_asset).then_some(priced.from_asset.as_str());
     if chan_asset.as_deref() != expected_chan_asset {
         return Ok(fail_incorrect_details());

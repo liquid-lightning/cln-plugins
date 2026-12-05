@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(TEST_NETWORK != 'liquid-regtest',
                                 reason="Liquid asset channels need elementsd")
 
 TO_AMOUNT_MSAT = 100_000_000  # 100,000 units of to_asset -- well within CHANNEL_UNITS either side
-MARGINS = {'low': 2010, 'medium': 2030, 'high': 2060}  # pricetiers-plugin's own MARGINS
+MARGINS = {'low': 1010, 'medium': 1030, 'high': 1060}  # pricetiers-plugin's own MARGINS
 
 
 def tier_from_amount(to_amount_msat, tier_name, rate_ppm=DEFAULT_RATE_PPM,
@@ -108,7 +108,8 @@ def test_cross_asset_swap_no_leg1_route_to_provider(node_factory, bitcoind):
 
     pair = f'{asset_a}:{asset_b}:{DEFAULT_RATE_PPM}:{DEFAULT_FEE_BASE_MSAT}'
     l2 = node_factory.get_node(options={'plugin': [ASSETSWAP_PLUGIN, PRICETIERS_PLUGIN],
-                                        'pricetiers-pair': pair})
+                                        'pricetiers-pair': pair,
+                                        'assetswap-mode': 'server'})
     l1, l3 = node_factory.get_nodes(2, opts=[
         {'plugin': ASSETSWAP_PLUGIN, 'assetswap-provider': l2.info['id']},
         {'plugin': ASSETSWAP_PLUGIN},
@@ -163,7 +164,8 @@ def test_cross_asset_swap_leg2_unreachable_then_retry_succeeds(node_factory, bit
 
     pair = f'{asset_a}:{asset_b}:{DEFAULT_RATE_PPM}:{DEFAULT_FEE_BASE_MSAT}'
     l2 = node_factory.get_node(options={'plugin': [ASSETSWAP_PLUGIN, PRICETIERS_PLUGIN],
-                                        'pricetiers-pair': pair})
+                                        'pricetiers-pair': pair,
+                                        'assetswap-mode': 'server'})
     l1, l3 = node_factory.get_nodes(2, opts=[
         {'plugin': ASSETSWAP_PLUGIN, 'assetswap-provider': l2.info['id']},
         {'plugin': ASSETSWAP_PLUGIN},

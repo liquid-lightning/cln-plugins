@@ -28,15 +28,16 @@
 use crate::assetinvoice::checked_wrapper;
 use crate::cltv::{block_seconds, payer_leg1_final_cltv};
 use crate::protocol::{encode_swap_metadata, fetch_price_tiers, leg2_maxfee, SwapMetadata};
-use crate::rpc::{asset_layers, getroutes_path_to_sendpay_route, new_rpc, param, rpc_path};
+use crate::rpc::{asset_layers, getroutes_path_to_sendpay_route, new_rpc, param, require_client_mode, rpc_path};
 use crate::State;
 use anyhow::{anyhow, Error};
 use cln_plugin::Plugin;
 use cln_rpc::model::requests::{
-    DecodeRequest, GetinfoRequest, GetroutesRequest, SendpayRequest, WaitsendpayRequest,
-    XpayRequest,
+    DatastoreMode, DatastoreRequest, DecodeRequest, GetinfoRequest, GetroutesRequest,
+    SendpayRequest, WaitsendpayRequest, XpayRequest,
 };
 use cln_rpc::primitives::{Amount, Sha256};
+use cln_rpc::ClnRpc;
 use serde_json::{json, Value};
 use std::str::FromStr;
 
@@ -61,6 +62,26 @@ fn leg2_cost(p: &Plugin<State>, amount_msat: u64) -> Result<u64, Error> {
         .ok_or_else(|| anyhow!("{amount_msat} msat plus leg 2's fee budget doesn't fit in a u64"))
 }
 
+/// Notes which asset the payment `payment_hash` goes out in, under
+/// `assetchan/pay/<payment_hash>` (assetchan-pay's key): listpays reports
+/// its amount in that asset's msat but can't say which asset that is, so
+/// wallets read it from here. Best effort - a failed note only costs
+/// the wallet its display, never the payment.
+async fn note_pay_asset(rpc: &mut ClnRpc, payment_hash: &str, asset: &str) {
+    let note = rpc
+        .call_typed(&DatastoreRequest {
+            generation: None,
+            hex: None,
+            mode: Some(DatastoreMode::CREATE_OR_REPLACE),
+            string: Some(asset.to_string()),
+            key: vec!["assetchan".into(), "pay".into(), payment_hash.to_string()],
+        })
+        .await;
+    if let Err(e) = note {
+        log::warn!("assetswap: noting the asset of payment {payment_hash}: {e}");
+    }
+}
+
 /// Ask this node's own `pricetiers-plugin` what paying `assetinvoice` would
 /// cost, for display purposes. This is NOT a quote from the swap provider
 /// -- it only returns real numbers if this node happens to carry the same
@@ -69,19 +90,24 @@ fn leg2_cost(p: &Plugin<State>, amount_msat: u64) -> Result<u64, Error> {
 /// for a payer to learn a remote provider's price without asking it, and
 /// asking it is exactly the round trip this design avoids. If this node
 /// has no matching config, it fails the same way an unsupported pair
-/// would.
+/// would. `from_asset` (optional) prices paying in that asset - the pair
+/// payassetinvoice's own `from_asset` would use; omitted, the first pair
+/// configured for the invoice's asset.
 pub(crate) async fn quoteassetinvoice(p: Plugin<State>, args: Value) -> Result<Value, Error> {
+    require_client_mode(&p, "quoteassetinvoice")?;
     let encoded = param(&args, 0, "assetinvoice")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Missing assetinvoice"))?;
+    let from_asset = param(&args, 1, "from_asset").and_then(Value::as_str);
     let mut rpc = new_rpc(&p).await?;
     let wrapper = checked_wrapper(&mut rpc, encoded).await?;
     let cost_msat = leg2_cost(&p, wrapper.amount_msat)?;
-    let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, cost_msat).await?;
+    let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, from_asset, cost_msat).await?;
     Ok(json!(priced))
 }
 
 pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Value, Error> {
+    require_client_mode(&p, "payassetinvoice")?;
     let encoded = param(&args, 0, "assetinvoice")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Missing assetinvoice"))?;
@@ -118,6 +144,7 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
     let direct_err = if want_direct {
         // (An invoice of another chain's node fails here too: xpay refuses
         // an invoice for another network.)
+        note_pay_asset(&mut rpc, &wrapper.payment_hash, &wrapper.asset).await;
         let direct = match asset_layers(&mut rpc, &wrapper.asset).await {
             Ok(layers) => rpc
                 .call_typed(&XpayRequest {
@@ -172,7 +199,7 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
     let (from_asset, from_amount_msat) = match (from_asset, from_amount_override) {
         (Some(a), Some(m)) => (a, m),
         (Some(a), None) => {
-            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, leg2_cost(&p, wrapper.amount_msat)?)
+            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, Some(&a), leg2_cost(&p, wrapper.amount_msat)?)
                 .await
                 .map_err(|e| anyhow!("can't price paying in {a}: {e}"))?;
             if priced.from_asset != a {
@@ -189,7 +216,7 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
             (priced.from_asset, tier.from_amount_msat)
         }
         (None, _) => {
-            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, leg2_cost(&p, wrapper.amount_msat)?)
+            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, None, leg2_cost(&p, wrapper.amount_msat)?)
                 .await
                 .map_err(|e| anyhow!("direct payment failed; can't price a swap locally: {e}"))?;
             let tier = priced
@@ -257,6 +284,8 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
         final_bolt11: wrapper.bolt11.clone(),
         to_asset: wrapper.asset.clone(),
     })?;
+    // Leg 1 goes out in from_asset (replacing a failed direct attempt's note).
+    note_pay_asset(&mut rpc, &wrapper.payment_hash, &from_asset).await;
     rpc.call_typed(&SendpayRequest {
         amount_msat: Some(Amount::from_msat(from_amount_msat)),
         bolt11: None,
