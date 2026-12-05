@@ -25,20 +25,22 @@
 //! happens to hold the same `pricetiers-pair=` config as the provider (see
 //! its own doc comment).
 
+use crate::State;
 use crate::assetinvoice::checked_wrapper;
 use crate::cltv::{block_seconds, payer_leg1_final_cltv};
-use crate::protocol::{encode_swap_metadata, fetch_price_tiers, leg2_maxfee, SwapMetadata};
-use crate::rpc::{asset_layers, getroutes_path_to_sendpay_route, new_rpc, param, require_client_mode, rpc_path};
-use crate::State;
-use anyhow::{anyhow, Error};
+use crate::protocol::{SwapMetadata, encode_swap_metadata, fetch_price_tiers, leg2_maxfee};
+use crate::rpc::{
+    asset_layers, getroutes_path_to_sendpay_route, new_rpc, param, require_client_mode, rpc_path,
+};
+use anyhow::{Error, anyhow};
 use cln_plugin::Plugin;
+use cln_rpc::ClnRpc;
 use cln_rpc::model::requests::{
     DatastoreMode, DatastoreRequest, DecodeRequest, GetinfoRequest, GetroutesRequest,
     SendpayRequest, WaitsendpayRequest, XpayRequest,
 };
 use cln_rpc::primitives::{Amount, Sha256};
-use cln_rpc::ClnRpc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::str::FromStr;
 
 /// The provider knobs a payer assumes when asking for leg 1's CLTV: the
@@ -135,7 +137,9 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
     // provider for this pair", which a plain payer isn't), so without an
     // amount here too, the swap would only ever price successfully on a
     // node that happens to also hold that config.
-    let from_asset = param(&args, 2, "from_asset").and_then(Value::as_str).map(str::to_string);
+    let from_asset = param(&args, 2, "from_asset")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let from_amount_override = param(&args, 3, "from_amount_msat").and_then(Value::as_u64);
     let mut rpc = new_rpc(&p).await?;
     let wrapper = checked_wrapper(&mut rpc, encoded).await?;
@@ -186,7 +190,12 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
     let Some(&provider) = p.state().config.providers.first() else {
         return Err(anyhow!(
             "{}no assetswap-provider is configured to attempt a swap",
-            direct_err.map(|e| format!("direct payment in asset {} failed ({e}), and ", wrapper.asset)).unwrap_or_default()
+            direct_err
+                .map(|e| format!(
+                    "direct payment in asset {} failed ({e}), and ",
+                    wrapper.asset
+                ))
+                .unwrap_or_default()
         ));
     };
 
@@ -199,13 +208,19 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
     let (from_asset, from_amount_msat) = match (from_asset, from_amount_override) {
         (Some(a), Some(m)) => (a, m),
         (Some(a), None) => {
-            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, Some(&a), leg2_cost(&p, wrapper.amount_msat)?)
-                .await
-                .map_err(|e| anyhow!("can't price paying in {a}: {e}"))?;
+            let priced = fetch_price_tiers(
+                &mut rpc,
+                &wrapper.asset,
+                Some(&a),
+                leg2_cost(&p, wrapper.amount_msat)?,
+            )
+            .await
+            .map_err(|e| anyhow!("can't price paying in {a}: {e}"))?;
             if priced.from_asset != a {
                 return Err(anyhow!(
                     "no pair configured paying {a} for {}: provider prices it in {} instead",
-                    wrapper.asset, priced.from_asset
+                    wrapper.asset,
+                    priced.from_asset
                 ));
             }
             let tier = priced
@@ -216,9 +231,14 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
             (priced.from_asset, tier.from_amount_msat)
         }
         (None, _) => {
-            let priced = fetch_price_tiers(&mut rpc, &wrapper.asset, None, leg2_cost(&p, wrapper.amount_msat)?)
-                .await
-                .map_err(|e| anyhow!("direct payment failed; can't price a swap locally: {e}"))?;
+            let priced = fetch_price_tiers(
+                &mut rpc,
+                &wrapper.asset,
+                None,
+                leg2_cost(&p, wrapper.amount_msat)?,
+            )
+            .await
+            .map_err(|e| anyhow!("direct payment failed; can't price a swap locally: {e}"))?;
             let tier = priced
                 .tiers
                 .iter()
@@ -244,8 +264,16 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
         Some(&s) => s,
         None => wrapper.block_seconds.filter(|&s| s > 0).unwrap_or(s1),
     };
-    let final_cltv = payer_leg1_final_cltv(leg2_final_cltv, PROVIDER_SAFETY_BLOCKS, PROVIDER_MIN_HOP_BUDGET, s1, s2)
-        .ok_or_else(|| anyhow!("leg 2's final CLTV of {leg2_final_cltv} blocks of {s2}s is too long"))?;
+    let final_cltv = payer_leg1_final_cltv(
+        leg2_final_cltv,
+        PROVIDER_SAFETY_BLOCKS,
+        PROVIDER_MIN_HOP_BUDGET,
+        s1,
+        s2,
+    )
+    .ok_or_else(|| {
+        anyhow!("leg 2's final CLTV of {leg2_final_cltv} blocks of {s2}s is too long")
+    })?;
 
     let my_id = rpc.call_typed(&GetinfoRequest {}).await?.id;
     let maxfee_msat = from_amount_msat / 100; // 1% leg-1 routing-fee budget
@@ -268,7 +296,9 @@ pub(crate) async fn payassetinvoice(p: Plugin<State>, args: Value) -> Result<Val
             maxparts: Some(1),
         })
         .await
-        .map_err(|e| anyhow!("no leg-1 route to swap provider {provider} in asset {from_asset}: {e}"))?;
+        .map_err(|e| {
+            anyhow!("no leg-1 route to swap provider {provider} in asset {from_asset}: {e}")
+        })?;
     let best = routes
         .routes
         .first()

@@ -2,19 +2,19 @@
 //! RPC into one self-contained string that also carries the asset it
 //! requires, since that asset isn't part of the signed bolt11 bytes.
 
+use crate::State;
 use crate::cltv::block_seconds;
 use crate::protocol::{check_asset, is_asset_id};
 use crate::rpc::{new_rpc, param, require_client_mode, rpc_path};
-use crate::State;
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use base64::Engine as _;
 use cln_plugin::Plugin;
+use cln_rpc::ClnRpc;
 use cln_rpc::model::requests::{DecodeRequest, InvoiceRequest};
 use cln_rpc::model::responses::DecodeType;
-use cln_rpc::ClnRpc;
 use cln_rpc::primitives::{Amount, AmountOrAny};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AssetInvoiceWrapper {
@@ -52,7 +52,10 @@ const MAX_BLOCK_SECONDS: u64 = 3600;
 /// amount it is priced from, must be the invoice's own, or whoever handed us
 /// the wrapper could take leg 1 without the invoice ever being paid, or
 /// price it far above the invoice.
-pub(crate) async fn checked_wrapper(rpc: &mut ClnRpc, s: &str) -> Result<AssetInvoiceWrapper, Error> {
+pub(crate) async fn checked_wrapper(
+    rpc: &mut ClnRpc,
+    s: &str,
+) -> Result<AssetInvoiceWrapper, Error> {
     let w = decode_wrapper(s)?;
     let d = rpc
         .call_typed(&DecodeRequest {
@@ -62,14 +65,21 @@ pub(crate) async fn checked_wrapper(rpc: &mut ClnRpc, s: &str) -> Result<AssetIn
     if !matches!(d.item_type, DecodeType::BOLT11_INVOICE) || !d.valid {
         return Err(anyhow!("assetinvoice does not hold a valid bolt11 invoice"));
     }
-    if !d.payment_hash.is_some_and(|h| h.to_string().eq_ignore_ascii_case(&w.payment_hash)) {
+    if !d
+        .payment_hash
+        .is_some_and(|h| h.to_string().eq_ignore_ascii_case(&w.payment_hash))
+    {
         return Err(anyhow!("assetinvoice's payment_hash is not its invoice's"));
     }
     if d.amount_msat.map(|a| a.msat()) != Some(w.amount_msat) {
         return Err(anyhow!("assetinvoice's amount_msat is not its invoice's"));
     }
-    if w.block_seconds.is_some_and(|s| s == 0 || s > MAX_BLOCK_SECONDS) {
-        return Err(anyhow!("assetinvoice's block_seconds is out of range (1..={MAX_BLOCK_SECONDS})"));
+    if w.block_seconds
+        .is_some_and(|s| s == 0 || s > MAX_BLOCK_SECONDS)
+    {
+        return Err(anyhow!(
+            "assetinvoice's block_seconds is out of range (1..={MAX_BLOCK_SECONDS})"
+        ));
     }
     Ok(w)
 }
@@ -158,8 +168,9 @@ mod tests {
     #[test]
     fn wrapper_block_seconds_is_optional() {
         // A wrapper from before block_seconds still decodes...
-        let old = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"v":1,"bolt11":"lnbcrt1","payment_hash":"00","asset":"eth","amount_msat":5}"#);
+        let old = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"v":1,"bolt11":"lnbcrt1","payment_hash":"00","asset":"eth","amount_msat":5}"#,
+        );
         assert_eq!(decode_wrapper(&old).unwrap().block_seconds, None);
         // ...and a new one round-trips it.
         let w = AssetInvoiceWrapper {
@@ -170,6 +181,11 @@ mod tests {
             amount_msat: 5,
             block_seconds: Some(2),
         };
-        assert_eq!(decode_wrapper(&encode_wrapper(&w).unwrap()).unwrap().block_seconds, Some(2));
+        assert_eq!(
+            decode_wrapper(&encode_wrapper(&w).unwrap())
+                .unwrap()
+                .block_seconds,
+            Some(2)
+        );
     }
 }

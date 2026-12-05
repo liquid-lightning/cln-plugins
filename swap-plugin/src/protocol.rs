@@ -3,7 +3,7 @@
 //! accepts/rejects live, in `htlc.rs`'s `htlc_accepted` hook), and the
 //! datastore-backed record of a swap the provider has committed to.
 
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use cln_rpc::ClnRpc;
 use serde::{Deserialize, Serialize};
 
@@ -194,8 +194,10 @@ mod tests {
 
     #[test]
     fn legacy_record() {
-        let r: QuoteRecord =
-            serde_json::from_str(r#"{"state":"claimed","from_asset":"a","to_asset":"b","final_bolt11":"x"}"#).unwrap();
+        let r: QuoteRecord = serde_json::from_str(
+            r#"{"state":"claimed","from_asset":"a","to_asset":"b","final_bolt11":"x"}"#,
+        )
+        .unwrap();
         assert_eq!(r.v, 0);
         assert!(r.leg2_node.is_none() && r.preimage.is_none() && r.paying_since.is_none());
     }

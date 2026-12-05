@@ -8,12 +8,12 @@
 //! The arithmetic is in the pure functions here (unit-tested below);
 //! `block_seconds` does the lookup, once per node.
 
-use crate::rpc::METHOD_NOT_FOUND;
 use crate::State;
-use anyhow::{anyhow, Error};
+use crate::rpc::METHOD_NOT_FOUND;
+use anyhow::{Error, anyhow};
 use cln_plugin::Plugin;
 use cln_rpc::ClnRpc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub(crate) const LIQUID_BLOCK_SECS: u64 = 60;
@@ -63,7 +63,10 @@ pub(crate) fn leg2_maxdelay(rel1: u32, safety_blocks: u32, s1: u64, s2: u64) -> 
     if s1 == 0 || s2 == 0 {
         return None;
     }
-    let avail = u64::from(rel1).checked_mul(s1)?.checked_sub(reserve_secs(safety_blocks, s1, s2)?)?;
+    let avail =
+        u64::from(rel1)
+            .checked_mul(s1)?
+            .checked_sub(reserve_secs(safety_blocks, s1, s2)?)?;
     u32::try_from(avail / s2).ok()
 }
 
@@ -79,7 +82,8 @@ pub(crate) fn leg2_cltv_gate(
     s2: u64,
 ) -> Option<u32> {
     let maxdelay = leg2_maxdelay(rel1, safety_blocks, s1, s2)?;
-    (u64::from(maxdelay) >= u64::from(leg2_final_cltv) + u64::from(min_hop_budget)).then_some(maxdelay)
+    (u64::from(maxdelay) >= u64::from(leg2_final_cltv) + u64::from(min_hop_budget))
+        .then_some(maxdelay)
 }
 
 /// The final CLTV a payer asks of leg 1 (in its own, leg-1, blocks): the
@@ -109,13 +113,21 @@ pub(crate) fn giveup_margin(safety_blocks: u32) -> u32 {
 
 /// Ask a node its seconds per block.
 async fn discover(rpc: &mut ClnRpc) -> Result<u64, Error> {
-    match rpc.call_raw::<Value, _>("evm-status", &json!({"cached": true})).await {
-        Ok(v) => interval_seconds(&v["interval"]).ok_or_else(|| anyhow!("evm-status gave no usable interval")),
+    match rpc
+        .call_raw::<Value, _>("evm-status", &json!({"cached": true}))
+        .await
+    {
+        Ok(v) => interval_seconds(&v["interval"])
+            .ok_or_else(|| anyhow!("evm-status gave no usable interval")),
         Err(e) if e.code == Some(METHOD_NOT_FOUND) => {
-            let info: Value = rpc.call_raw("getinfo", &json!({})).await.map_err(|e| anyhow!("getinfo: {e}"))?;
+            let info: Value = rpc
+                .call_raw("getinfo", &json!({}))
+                .await
+                .map_err(|e| anyhow!("getinfo: {e}"))?;
             let network = info["network"].as_str().unwrap_or_default();
-            network_block_seconds(network)
-                .ok_or_else(|| anyhow!("unknown block time for network {network:?}: set assetswap-block-seconds"))
+            network_block_seconds(network).ok_or_else(|| {
+                anyhow!("unknown block time for network {network:?}: set assetswap-block-seconds")
+            })
         }
         Err(e) => Err(anyhow!("evm-status: {e}")),
     }
@@ -133,7 +145,13 @@ pub(crate) async fn block_seconds(
     if let Some(&s) = p.state().config.block_seconds.get(asset) {
         return Ok(s);
     }
-    if let Some(&s) = p.state().block_secs.lock().unwrap_or_else(|e| e.into_inner()).get(node) {
+    if let Some(&s) = p
+        .state()
+        .block_secs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(node)
+    {
         return Ok(s);
     }
     let s = discover(rpc)
@@ -235,7 +253,10 @@ mod tests {
         assert_eq!(leg2_cltv_gate(71, 18, 18, 34, LIQ, LIQ), None);
         // EVM payee wanting 144 blocks of 2 s: 288 + 68 = 356 s of route,
         // plus 1200 s of reserve: 26 Liquid blocks are enough, 25 aren't.
-        assert_eq!(leg2_cltv_gate(26, 144, 18, 34, LIQ, 2), Some((1560 - 1200) / 2));
+        assert_eq!(
+            leg2_cltv_gate(26, 144, 18, 34, LIQ, 2),
+            Some((1560 - 1200) / 2)
+        );
         assert_eq!(leg2_cltv_gate(25, 144, 18, 34, LIQ, 2), None);
         // A Bitcoin payee wanting 144 blocks is a day: Liquid blocks for it.
         assert_eq!(leg2_cltv_gate(1500, 144, 18, 34, LIQ, BTC), None);
@@ -246,14 +267,28 @@ mod tests {
 
     #[test]
     fn payer_cltv_passes_the_gate() {
-        for (s1, s2) in [(LIQ, 2), (LIQ, LIQ), (LIQ, 120), (LIQ, BTC), (BTC, LIQ), (BTC, 2), (2, BTC)] {
+        for (s1, s2) in [
+            (LIQ, 2),
+            (LIQ, LIQ),
+            (LIQ, 120),
+            (LIQ, BTC),
+            (BTC, LIQ),
+            (BTC, 2),
+            (2, BTC),
+        ] {
             for final2 in [9, 18, 144, 2016] {
                 let c = payer_leg1_final_cltv(final2, 18, 34, s1, s2).unwrap();
                 // Accepted with up to PAYER_SLACK_BLOCKS blocks found on the way...
                 let rel1 = c - PAYER_SLACK_BLOCKS as u32;
-                assert!(leg2_cltv_gate(rel1, final2, 18, 34, s1, s2).is_some(), "{s1} {s2} {final2} {c}");
+                assert!(
+                    leg2_cltv_gate(rel1, final2, 18, 34, s1, s2).is_some(),
+                    "{s1} {s2} {final2} {c}"
+                );
                 // ...and no more is asked than that (rounded up).
-                assert!(leg2_cltv_gate(rel1 - 1, final2, 18, 34, s1, s2).is_none(), "{s1} {s2} {final2} {c}");
+                assert!(
+                    leg2_cltv_gate(rel1 - 1, final2, 18, 34, s1, s2).is_none(),
+                    "{s1} {s2} {final2} {c}"
+                );
             }
         }
     }

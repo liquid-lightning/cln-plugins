@@ -39,7 +39,7 @@ mod pay;
 mod protocol;
 mod rpc;
 
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use cln_plugin::{Builder, HookBuilder};
 use cln_rpc::primitives::PublicKey;
 use std::collections::{HashMap, HashSet};
@@ -119,10 +119,12 @@ async fn main() -> Result<(), Error> {
     let grpc_bind = match plugin.option(&config::OPT_GRPC_PORT)? {
         None => None,
         Some(port) => {
-            let port = u16::try_from(port).map_err(|_| anyhow!("bad assetswap-grpc-port {port}"))?;
+            let port =
+                u16::try_from(port).map_err(|_| anyhow!("bad assetswap-grpc-port {port}"))?;
             let host = plugin.option(&config::OPT_GRPC_HOST)?;
-            let ip: std::net::IpAddr =
-                host.parse().map_err(|e| anyhow!("bad assetswap-grpc-host {host}: {e}"))?;
+            let ip: std::net::IpAddr = host
+                .parse()
+                .map_err(|e| anyhow!("bad assetswap-grpc-host {host}: {e}"))?;
             Some(std::net::SocketAddr::new(ip, port))
         }
     };
@@ -150,16 +152,28 @@ async fn main() -> Result<(), Error> {
     )?;
 
     let int = |name: &str, default: i64| -> Result<i64, Error> {
-        Ok(plugin.option_str(name)?.and_then(|v| v.as_i64()).unwrap_or(default))
+        Ok(plugin
+            .option_str(name)?
+            .and_then(|v| v.as_i64())
+            .unwrap_or(default))
     };
     let config = config::Config {
         mode,
         providers,
         remotes,
         block_seconds,
-        safety_blocks: config::non_negative("assetswap-cltv-safety-blocks", int("assetswap-cltv-safety-blocks", 18)?)?,
-        min_hop_budget: config::non_negative("assetswap-min-hop-budget", int("assetswap-min-hop-budget", 34)?)?,
-        leg2_maxfee_ppm: config::non_negative("assetswap-leg2-maxfee-ppm", int("assetswap-leg2-maxfee-ppm", 5000)?)?,
+        safety_blocks: config::non_negative(
+            "assetswap-cltv-safety-blocks",
+            int("assetswap-cltv-safety-blocks", 18)?,
+        )?,
+        min_hop_budget: config::non_negative(
+            "assetswap-min-hop-budget",
+            int("assetswap-min-hop-budget", 34)?,
+        )?,
+        leg2_maxfee_ppm: config::non_negative(
+            "assetswap-leg2-maxfee-ppm",
+            int("assetswap-leg2-maxfee-ppm", 5000)?,
+        )?,
         leg2_maxfee_base_msat: config::non_negative(
             "assetswap-leg2-maxfee-base-msat",
             int("assetswap-leg2-maxfee-base-msat", 5000)?,
@@ -172,14 +186,19 @@ async fn main() -> Result<(), Error> {
     let provider = async {
         let mut rpc = cln_rpc::ClnRpc::new(&rpc_file).await?;
         let cfg: serde_json::Value = rpc
-            .call_raw("listconfigs", &serde_json::json!({"config": "important-plugin"}))
+            .call_raw(
+                "listconfigs",
+                &serde_json::json!({"config": "important-plugin"}),
+            )
             .await
             .map_err(|e| anyhow!("listconfigs: {e}"))?;
         Ok::<_, Error>(config::is_important(&cfg, &std::env::current_exe()?))
     }
     .await
     .unwrap_or_else(|e| {
-        log::warn!("assetswap: can't tell whether we're an important plugin ({e}): taking no new swaps");
+        log::warn!(
+            "assetswap: can't tell whether we're an important plugin ({e}): taking no new swaps"
+        );
         false
     });
     if mode == config::Mode::Server && !provider {

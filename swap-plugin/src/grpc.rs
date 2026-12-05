@@ -23,10 +23,11 @@ pub(crate) mod pb {
 
 use pb::asset_swap_server::{AssetSwap, AssetSwapServer};
 use pb::{
-    AssetBalance, AssetInvoiceRequest, AssetInvoiceResponse, AssetTxAmount, AssetTxOutput, AssetUtxo,
-    AssetWalletTx, ListAssetBalancesRequest, ListAssetBalancesResponse, ListAssetTransactionsRequest,
-    ListAssetTransactionsResponse, ListAssetUtxosRequest, ListAssetUtxosResponse, NewAssetAddressRequest,
-    NewAssetAddressResponse, OpenAssetChannelRequest, OpenAssetChannelResponse, PayAssetInvoiceRequest,
+    AssetBalance, AssetInvoiceRequest, AssetInvoiceResponse, AssetTxAmount, AssetTxOutput,
+    AssetUtxo, AssetWalletTx, ListAssetBalancesRequest, ListAssetBalancesResponse,
+    ListAssetTransactionsRequest, ListAssetTransactionsResponse, ListAssetUtxosRequest,
+    ListAssetUtxosResponse, NewAssetAddressRequest, NewAssetAddressResponse,
+    OpenAssetChannelRequest, OpenAssetChannelResponse, PayAssetInvoiceRequest,
     PayAssetInvoiceResponse, QuoteAssetInvoiceRequest, QuoteAssetInvoiceResponse, QuoteAssetTier,
     SendAssetRequest, SendAssetResponse,
 };
@@ -41,7 +42,11 @@ struct Service {
 
 /// Serves AssetSwap on `bind` until it fails. `network_dir` is where
 /// cln-grpc keeps `ca.pem`, `server.pem` and `server-key.pem`.
-pub(crate) async fn serve(bind: SocketAddr, network_dir: &Path, rpc_file: PathBuf) -> Result<(), Error> {
+pub(crate) async fn serve(
+    bind: SocketAddr,
+    network_dir: &Path,
+    rpc_file: PathBuf,
+) -> Result<(), Error> {
     let ca = read_cert(&network_dir.join("ca.pem")).await?;
     let cert = read_cert(&network_dir.join("server.pem")).await?;
     let key = read_cert(&network_dir.join("server-key.pem")).await?;
@@ -65,7 +70,10 @@ async fn read_cert(path: &Path) -> Result<Vec<u8>, Error> {
     loop {
         match tokio::fs::read(path).await {
             Ok(pem) => return Ok(pem),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::time::Instant::now() < deadline => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && tokio::time::Instant::now() < deadline =>
+            {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -164,7 +172,11 @@ impl AssetSwap for Service {
             .to_string();
         let status = result
             .get("status")
-            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
             .unwrap_or_default();
         Ok(tonic::Response::new(PayAssetInvoiceResponse {
             payment_preimage,
@@ -189,7 +201,11 @@ impl AssetSwap for Service {
             .into_iter()
             .flatten()
             .map(|b| AssetBalance {
-                asset: b.get("asset").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                asset: b
+                    .get("asset")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
                 channel_balance_msat: b
                     .get("channel_balance_msat")
                     .and_then(serde_json::Value::as_u64)
@@ -205,7 +221,10 @@ impl AssetSwap for Service {
         // no asset wallet, and channel balances alone are the answer.
         let mut asset_wallet_lbtc_msat = 0;
         if let Ok(funds) = rpc
-            .call_raw::<serde_json::Value, _>("assetchan-funds", &serde_json::json!({ "channels": false }))
+            .call_raw::<serde_json::Value, _>(
+                "assetchan-funds",
+                &serde_json::json!({ "channels": false }),
+            )
             .await
         {
             let held = funds.get("elements").and_then(serde_json::Value::as_object);
@@ -259,7 +278,8 @@ impl AssetSwap for Service {
         let mut rpc = ClnRpc::new(&self.rpc_file)
             .await
             .map_err(|e| Status::new(Code::Internal, e.to_string()))?;
-        let params = serde_json::json!({ "addr": req.address, "asset": req.asset, "amount": units });
+        let params =
+            serde_json::json!({ "addr": req.address, "asset": req.asset, "amount": units });
         let result: serde_json::Value = rpc
             .call_raw("assetchan-send", &params)
             .await
@@ -299,7 +319,10 @@ impl AssetSwap for Service {
             params
                 .as_object_mut()
                 .expect("object literal above")
-                .insert("fee_reserve".to_string(), serde_json::Value::Number(reserve.into()));
+                .insert(
+                    "fee_reserve".to_string(),
+                    serde_json::Value::Number(reserve.into()),
+                );
         }
         let result: serde_json::Value = rpc
             .call_raw("assetchan-open", &params)
@@ -330,10 +353,15 @@ impl AssetSwap for Service {
             .await
             .map_err(|e| internal_status("assetchan-listunspent", e))?;
         let str_of = |u: &serde_json::Value, k: &str| {
-            u.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
+            u.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
         };
         let u64_of = |u: &serde_json::Value, k: &str| {
-            u.get(k).and_then(serde_json::Value::as_u64).unwrap_or_default()
+            u.get(k)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default()
         };
         let utxos = result
             .get("utxos")
@@ -352,7 +380,6 @@ impl AssetSwap for Service {
         Ok(tonic::Response::new(ListAssetUtxosResponse { utxos }))
     }
 
-
     async fn list_asset_transactions(
         &self,
         _request: tonic::Request<ListAssetTransactionsRequest>,
@@ -370,9 +397,19 @@ impl AssetSwap for Service {
             .into_iter()
             .flatten()
             .map(|t| AssetWalletTx {
-                txid: t.get("txid").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
-                blockheight: t.get("blockheight").and_then(serde_json::Value::as_u64).unwrap_or_default() as u32,
-                time: t.get("time").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+                txid: t
+                    .get("txid")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                blockheight: t
+                    .get("blockheight")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as u32,
+                time: t
+                    .get("time")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default(),
                 fee_msat: t
                     .get("fee")
                     .and_then(serde_json::Value::as_u64)
@@ -384,13 +421,21 @@ impl AssetSwap for Service {
                     .into_iter()
                     .flatten()
                     .map(|o| AssetTxOutput {
-                        asset: o.get("asset").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        asset: o
+                            .get("asset")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                         amount_msat: o
                             .get("amount")
                             .and_then(serde_json::Value::as_i64)
                             .unwrap_or_default()
                             .saturating_mul(1000),
-                        address: o.get("address").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        address: o
+                            .get("address")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                     })
                     .collect(),
                 amounts: t
@@ -399,7 +444,11 @@ impl AssetSwap for Service {
                     .into_iter()
                     .flatten()
                     .map(|a| AssetTxAmount {
-                        asset: a.get("asset").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                        asset: a
+                            .get("asset")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                         amount_msat: a
                             .get("amount")
                             .and_then(serde_json::Value::as_i64)
@@ -409,9 +458,10 @@ impl AssetSwap for Service {
                     .collect(),
             })
             .collect();
-        Ok(tonic::Response::new(ListAssetTransactionsResponse { transactions }))
+        Ok(tonic::Response::new(ListAssetTransactionsResponse {
+            transactions,
+        }))
     }
-
 }
 
 fn quote_response_from_json(result: &serde_json::Value) -> QuoteAssetInvoiceResponse {
@@ -421,8 +471,15 @@ fn quote_response_from_json(result: &serde_json::Value) -> QuoteAssetInvoiceResp
         .into_iter()
         .flatten()
         .map(|t| QuoteAssetTier {
-            name: t.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
-            rate_ppm: t.get("rate_ppm").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+            name: t
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            rate_ppm: t
+                .get("rate_ppm")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
             from_amount_msat: t
                 .get("from_amount_msat")
                 .and_then(serde_json::Value::as_u64)
@@ -435,7 +492,10 @@ fn quote_response_from_json(result: &serde_json::Value) -> QuoteAssetInvoiceResp
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        rate_ppm: result.get("rate_ppm").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+        rate_ppm: result
+            .get("rate_ppm")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
         fee_base_msat: result
             .get("fee_base_msat")
             .and_then(serde_json::Value::as_u64)
@@ -451,7 +511,9 @@ fn whole_units(amount_msat: u64) -> Result<u64, Status> {
     if amount_msat == 0 || amount_msat % 1000 != 0 {
         return Err(Status::new(
             Code::InvalidArgument,
-            format!("amount_msat {amount_msat} is not a positive whole number of asset units (1000 msat each)"),
+            format!(
+                "amount_msat {amount_msat} is not a positive whole number of asset units (1000 msat each)"
+            ),
         ));
     }
     Ok(amount_msat / 1000)

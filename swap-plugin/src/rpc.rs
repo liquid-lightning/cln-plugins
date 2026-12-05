@@ -3,15 +3,15 @@
 //! call arguments, converting askrene's route shape into sendpay's, and
 //! keeping a payment in one asset on channels in that asset.
 
+use crate::State;
 use crate::config::Mode;
 use crate::protocol::{check_asset, is_asset_id};
-use crate::State;
 use anyhow::anyhow;
 use cln_plugin::Plugin;
+use cln_rpc::ClnRpc;
 use cln_rpc::model::requests::SendpayRoute;
 use cln_rpc::model::responses::GetroutesRoutesPath;
-use cln_rpc::ClnRpc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// JSON-RPC "method not found": the node has no contrib/assetchan.
@@ -51,15 +51,20 @@ pub(crate) fn leg2_path(p: &Plugin<State>, asset: &str) -> PathBuf {
 
 pub(crate) async fn leg2_rpc(p: &Plugin<State>, asset: &str) -> Result<ClnRpc, anyhow::Error> {
     let path = leg2_path(p, asset);
-    ClnRpc::new(&path)
-        .await
-        .map_err(|e| anyhow!("can't reach the node paying in {asset} at {}: {e}", path.display()))
+    ClnRpc::new(&path).await.map_err(|e| {
+        anyhow!(
+            "can't reach the node paying in {asset} at {}: {e}",
+            path.display()
+        )
+    })
 }
 
 /// A node's `getinfo`, untyped (only `id`, `network` and `blockheight`
 /// are read from it).
 pub(crate) async fn getinfo(rpc: &mut ClnRpc) -> Result<Value, anyhow::Error> {
-    rpc.call_raw("getinfo", &json!({})).await.map_err(|e| anyhow!("getinfo: {e}"))
+    rpc.call_raw("getinfo", &json!({}))
+        .await
+        .map_err(|e| anyhow!("getinfo: {e}"))
 }
 
 /// Read a parameter by position (array-style call) or name (object-style
@@ -89,13 +94,19 @@ pub(crate) fn getroutes_path_to_sendpay_route(path: &[GetroutesRoutesPath]) -> V
 
 /// The asset of our channel `scid` (or local alias): `None` for one in the
 /// native coin, else the issued asset's id.
-pub(crate) async fn channel_asset(rpc: &mut ClnRpc, scid: &str) -> Result<Option<String>, anyhow::Error> {
+pub(crate) async fn channel_asset(
+    rpc: &mut ClnRpc,
+    scid: &str,
+) -> Result<Option<String>, anyhow::Error> {
     let res: Value = rpc.call_raw("listpeerchannels", &json!({})).await?;
     let chan = res["channels"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["short_channel_id"].as_str() == Some(scid) || c["alias"]["local"].as_str() == Some(scid))
+        .find(|c| {
+            c["short_channel_id"].as_str() == Some(scid)
+                || c["alias"]["local"].as_str() == Some(scid)
+        })
         .ok_or_else(|| anyhow!("no channel {scid}"))?;
     Ok(chan["asset"].as_str().map(str::to_string))
 }
@@ -108,9 +119,15 @@ pub(crate) async fn channel_asset(rpc: &mut ClnRpc, scid: &str) -> Result<Option
 /// channels: no layer needed, and an issued asset can't be paid there.
 /// An asset string that is neither an asset id nor a known native coin
 /// label is refused rather than guessed at.
-pub(crate) async fn asset_layers(rpc: &mut ClnRpc, asset: &str) -> Result<Vec<String>, anyhow::Error> {
+pub(crate) async fn asset_layers(
+    rpc: &mut ClnRpc,
+    asset: &str,
+) -> Result<Vec<String>, anyhow::Error> {
     check_asset(asset)?;
-    match rpc.call_raw::<Value, _>("assetchan-layer", &json!({"asset": asset})).await {
+    match rpc
+        .call_raw::<Value, _>("assetchan-layer", &json!({"asset": asset}))
+        .await
+    {
         Ok(v) => {
             let layer = v["layer"]
                 .as_str()
@@ -120,7 +137,9 @@ pub(crate) async fn asset_layers(rpc: &mut ClnRpc, asset: &str) -> Result<Vec<St
         }
         Err(e) if e.code == Some(METHOD_NOT_FOUND) => {
             if is_asset_id(asset) {
-                return Err(anyhow!("paying in asset {asset} needs contrib/assetchan on this node"));
+                return Err(anyhow!(
+                    "paying in asset {asset} needs contrib/assetchan on this node"
+                ));
             }
             Ok(vec![])
         }

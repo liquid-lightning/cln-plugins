@@ -8,7 +8,7 @@
 use crate::rpc::{new_rpc, require_client_mode};
 use anyhow::Error;
 use cln_plugin::Plugin;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::State;
 

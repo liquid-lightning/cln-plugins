@@ -6,9 +6,10 @@
 //! knows about the swap *mechanics*: who to route leg 1 to, and the CLTV
 //! knobs around accepting it.
 
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use cln_plugin::options::{
-    DefaultIntegerConfigOption, DefaultStringConfigOption, IntegerConfigOption, StringArrayConfigOption,
+    DefaultIntegerConfigOption, DefaultStringConfigOption, IntegerConfigOption,
+    StringArrayConfigOption,
 };
 use cln_rpc::primitives::PublicKey;
 use std::collections::HashMap;
@@ -35,7 +36,9 @@ impl Mode {
         match raw {
             "client" => Ok(Self::Client),
             "server" => Ok(Self::Server),
-            other => Err(anyhow!("assetswap-mode must be \"client\" or \"server\", got {other:?}")),
+            other => Err(anyhow!(
+                "assetswap-mode must be \"client\" or \"server\", got {other:?}"
+            )),
         }
     }
 }
@@ -46,13 +49,14 @@ impl Mode {
 /// than the reverse (a provider left in client mode just can't create/pay
 /// its own asset invoices, which it has no reason to do anyway). The one
 /// node that needs `server` explicitly set is the shared swap-provider.
-pub(crate) const OPT_MODE: DefaultStringConfigOption = DefaultStringConfigOption::new_str_with_default(
-    "assetswap-mode",
-    "client",
-    "\"client\" (default - create/pay asset invoices, read balances) or \"server\" \
+pub(crate) const OPT_MODE: DefaultStringConfigOption =
+    DefaultStringConfigOption::new_str_with_default(
+        "assetswap-mode",
+        "client",
+        "\"client\" (default - create/pay asset invoices, read balances) or \"server\" \
      (the shared swap-provider node - only settles leg-1 HTLCs via htlc_accepted, \
      nothing else).",
-);
+    );
 
 /// Port of the AssetSwap gRPC service (`crate::grpc`). Unset: no gRPC.
 pub(crate) const OPT_GRPC_PORT: IntegerConfigOption = IntegerConfigOption::new_i64_no_default(
@@ -60,55 +64,63 @@ pub(crate) const OPT_GRPC_PORT: IntegerConfigOption = IntegerConfigOption::new_i
     "Port to serve the cln.assetswap.v1.AssetSwap gRPC service on, with cln-grpc's mTLS \
      certificates. Unset (the default): no gRPC service.",
 );
-pub(crate) const OPT_GRPC_HOST: DefaultStringConfigOption = DefaultStringConfigOption::new_str_with_default(
-    "assetswap-grpc-host",
-    "127.0.0.1",
-    "Address the AssetSwap gRPC service binds to (default: loopback only, like grpc-host).",
-);
+pub(crate) const OPT_GRPC_HOST: DefaultStringConfigOption =
+    DefaultStringConfigOption::new_str_with_default(
+        "assetswap-grpc-host",
+        "127.0.0.1",
+        "Address the AssetSwap gRPC service binds to (default: loopback only, like grpc-host).",
+    );
 
-pub(crate) const OPT_PROVIDER: StringArrayConfigOption = StringArrayConfigOption::new_str_arr_no_default(
-    "assetswap-provider",
-    "A swap-provider node_id to route leg-1 asset payments to when paying a cross-asset \
+pub(crate) const OPT_PROVIDER: StringArrayConfigOption =
+    StringArrayConfigOption::new_str_arr_no_default(
+        "assetswap-provider",
+        "A swap-provider node_id to route leg-1 asset payments to when paying a cross-asset \
      invoice this node can't pay directly. Repeatable; only the first is used in this \
      increment.",
-);
-pub(crate) const OPT_REMOTE: StringArrayConfigOption = StringArrayConfigOption::new_str_arr_no_default(
-    "assetswap-remote",
-    "asset:rpc-file. A swap provider pays leg 2 in this asset from another node of \
+    );
+pub(crate) const OPT_REMOTE: StringArrayConfigOption =
+    StringArrayConfigOption::new_str_arr_no_default(
+        "assetswap-remote",
+        "asset:rpc-file. A swap provider pays leg 2 in this asset from another node of \
      its own, on another chain (e.g. eth:/path/to/evm-node/regtest/lightning-rpc), \
      instead of from this one. Repeatable, one per asset.",
-);
-pub(crate) const OPT_SAFETY_BLOCKS: DefaultIntegerConfigOption = DefaultIntegerConfigOption::new_i64_with_default(
-    "assetswap-cltv-safety-blocks",
-    18,
-    "CLTV blocks a swap provider keeps as margin on leg 1 over leg 2's final CLTV \
+    );
+pub(crate) const OPT_SAFETY_BLOCKS: DefaultIntegerConfigOption =
+    DefaultIntegerConfigOption::new_i64_with_default(
+        "assetswap-cltv-safety-blocks",
+        18,
+        "CLTV blocks a swap provider keeps as margin on leg 1 over leg 2's final CLTV \
      (default: mainnet's cltv_final)",
-);
-pub(crate) const OPT_MIN_HOP_BUDGET: DefaultIntegerConfigOption = DefaultIntegerConfigOption::new_i64_with_default(
-    "assetswap-min-hop-budget",
-    34,
-    "Up-front CLTV sanity-gate budget before even attempting leg 2 \
+    );
+pub(crate) const OPT_MIN_HOP_BUDGET: DefaultIntegerConfigOption =
+    DefaultIntegerConfigOption::new_i64_with_default(
+        "assetswap-min-hop-budget",
+        34,
+        "Up-front CLTV sanity-gate budget before even attempting leg 2 \
      (default: mainnet's cltv_expiry_delta)",
-);
+    );
 
-pub(crate) const OPT_BLOCK_SECONDS: StringArrayConfigOption = StringArrayConfigOption::new_str_arr_no_default(
-    "assetswap-block-seconds",
-    "asset:seconds. The block time of the chain payments in this asset are made on, \
+pub(crate) const OPT_BLOCK_SECONDS: StringArrayConfigOption =
+    StringArrayConfigOption::new_str_arr_no_default(
+        "assetswap-block-seconds",
+        "asset:seconds. The block time of the chain payments in this asset are made on, \
      overriding what is discovered from the node that makes or takes them (evm-status's \
      interval on an EVM node, else 60 on Liquid and 600 on Bitcoin). Leg 1's and leg 2's \
      CLTVs are compared by time, not block count. Repeatable, one per asset.",
-);
-pub(crate) const OPT_LEG2_MAXFEE_PPM: DefaultIntegerConfigOption = DefaultIntegerConfigOption::new_i64_with_default(
-    "assetswap-leg2-maxfee-ppm",
-    5000,
-    "Routing fee a swap provider allows leg 2, in parts per million of its amount, on top \
+    );
+pub(crate) const OPT_LEG2_MAXFEE_PPM: DefaultIntegerConfigOption =
+    DefaultIntegerConfigOption::new_i64_with_default(
+        "assetswap-leg2-maxfee-ppm",
+        5000,
+        "Routing fee a swap provider allows leg 2, in parts per million of its amount, on top \
      of assetswap-leg2-maxfee-base-msat; leg 1 must pay for it at the provider's price",
-);
-pub(crate) const OPT_LEG2_MAXFEE_BASE: DefaultIntegerConfigOption = DefaultIntegerConfigOption::new_i64_with_default(
-    "assetswap-leg2-maxfee-base-msat",
-    5000,
-    "Fixed part of the routing fee a swap provider allows leg 2, in msat of leg 2's asset",
-);
+    );
+pub(crate) const OPT_LEG2_MAXFEE_BASE: DefaultIntegerConfigOption =
+    DefaultIntegerConfigOption::new_i64_with_default(
+        "assetswap-leg2-maxfee-base-msat",
+        5000,
+        "Fixed part of the routing fee a swap provider allows leg 2, in msat of leg 2's asset",
+    );
 
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
@@ -137,7 +149,9 @@ pub(crate) fn parse_block_seconds(specs: &[String]) -> Result<HashMap<String, u6
             .rsplit_once(':')
             .filter(|(a, _)| !a.is_empty())
             .and_then(|(a, s)| s.parse::<u64>().ok().filter(|&s| s > 0).map(|s| (a, s)))
-            .ok_or_else(|| anyhow!("assetswap-block-seconds must be asset:seconds (seconds > 0), got {spec:?}"))?;
+            .ok_or_else(|| {
+                anyhow!("assetswap-block-seconds must be asset:seconds (seconds > 0), got {spec:?}")
+            })?;
         if out.insert(asset.to_string(), secs).is_some() {
             return Err(anyhow!("assetswap-block-seconds: {asset} given twice"));
         }
@@ -152,7 +166,10 @@ pub(crate) fn parse_remotes(specs: &[String]) -> Result<HashMap<String, PathBuf>
             .split_once(':')
             .filter(|(a, p)| !a.is_empty() && !p.is_empty())
             .ok_or_else(|| anyhow!("assetswap-remote must be asset:rpc-file, got {spec:?}"))?;
-        if remotes.insert(asset.to_string(), PathBuf::from(path)).is_some() {
+        if remotes
+            .insert(asset.to_string(), PathBuf::from(path))
+            .is_some()
+        {
             return Err(anyhow!("assetswap-remote: {asset} given twice"));
         }
     }

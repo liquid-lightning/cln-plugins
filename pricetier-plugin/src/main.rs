@@ -26,11 +26,13 @@
 //! table, so a payer's own local estimate (assetswap-plugin's
 //! `quoteassetinvoice`) matches what the provider will accept.
 
-use anyhow::{anyhow, Error};
-use cln_plugin::options::{DefaultIntegerConfigOption, StringArrayConfigOption, StringConfigOption};
+use anyhow::{Error, anyhow};
+use cln_plugin::options::{
+    DefaultIntegerConfigOption, StringArrayConfigOption, StringConfigOption,
+};
 use cln_plugin::{Builder, Plugin};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -50,11 +52,12 @@ const OPT_EMBER_URL: StringConfigOption = StringConfigOption::new_str_no_default
      http://ember-server-internal.ember-nodes.svc.cluster.local:8080). When set, the \
      quotable pairs come only from ember's GET /v1/price-pairs, polled periodically.",
 );
-const OPT_EMBER_REFRESH: DefaultIntegerConfigOption = DefaultIntegerConfigOption::new_i64_with_default(
-    "pricetiers-ember-refresh-secs",
-    30,
-    "How often to re-poll pricetiers-ember-url (default 30s)",
-);
+const OPT_EMBER_REFRESH: DefaultIntegerConfigOption =
+    DefaultIntegerConfigOption::new_i64_with_default(
+        "pricetiers-ember-refresh-secs",
+        30,
+        "How often to re-poll pricetiers-ember-url (default 30s)",
+    );
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Pair {
@@ -170,7 +173,10 @@ async fn fetch_ember_pairs(client: &reqwest::Client, url: &str) -> Result<Vec<Pa
 /// in place rather than emptying it - a brief ember outage shouldn't stop
 /// in-flight swaps from being priced.
 async fn poll_ember(url: String, refresh: Duration, pairs: Arc<RwLock<Vec<Pair>>>) {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             log::warn!("pricetiers: can't build HTTP client: {e}");
@@ -226,14 +232,20 @@ async fn main() -> Result<(), Error> {
     let pairs = Arc::new(RwLock::new(match &ember_url {
         Some(_) => {
             if !static_pairs.is_empty() {
-                log::warn!("pricetiers: pricetiers-ember-url is set, ignoring pricetiers-pair options");
+                log::warn!(
+                    "pricetiers: pricetiers-ember-url is set, ignoring pricetiers-pair options"
+                );
             }
             Vec::new()
         }
         None => static_pairs,
     }));
 
-    let plugin = plugin.start(State { pairs: pairs.clone() }).await?;
+    let plugin = plugin
+        .start(State {
+            pairs: pairs.clone(),
+        })
+        .await?;
     if let Some(url) = ember_url {
         tokio::spawn(poll_ember(url, refresh, pairs));
     }
@@ -246,7 +258,12 @@ mod tests {
     use super::*;
 
     fn pair(rate_ppm: u64, fee_base_msat: u64) -> Pair {
-        Pair { from_asset: "usdt".into(), to_asset: "lbtc".into(), rate_ppm, fee_base_msat }
+        Pair {
+            from_asset: "usdt".into(),
+            to_asset: "lbtc".into(),
+            rate_ppm,
+            fee_base_msat,
+        }
     }
 
     fn amounts(t: &[Tier]) -> Vec<u64> {
@@ -270,10 +287,16 @@ mod tests {
         assert_eq!(t[0].from_amount_msat, 6_312_500_000_000_000);
         // to_amount * rate_ppm is past u64 here, the result isn't.
         let t = make_tiers(&pair(1_000_000, 0), u64::MAX / 4).unwrap();
-        assert_eq!(t[0].from_amount_msat, (u128::from(u64::MAX / 4) * 1_010_000 / 1_000_000) as u64);
+        assert_eq!(
+            t[0].from_amount_msat,
+            (u128::from(u64::MAX / 4) * 1_010_000 / 1_000_000) as u64
+        );
         // rate_ppm * permille is past u64, rate_ppm * permille / 1000 isn't.
         let t = make_tiers(&pair(u64::MAX / 1100, 0), 0).unwrap();
-        assert_eq!(t[0].rate_ppm, (u128::from(u64::MAX / 1100) * 1010 / 1000) as u64);
+        assert_eq!(
+            t[0].rate_ppm,
+            (u128::from(u64::MAX / 1100) * 1010 / 1000) as u64
+        );
     }
 
     #[test]

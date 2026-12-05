@@ -21,23 +21,24 @@
 //! lightningd replays the pending HTLC -- from persistent config (`plugin=`
 //! in its `config` file), not `plugin start` (this plugin isn't dynamic).
 
+use crate::State;
 use crate::cltv::{block_seconds, giveup_margin, leg2_cltv_gate};
 use crate::config::Mode;
 use crate::protocol::{
-    check_asset, decode_swap_metadata, fetch_price_tiers, is_asset_id, leg2_maxfee, quote_key, QuoteRecord,
-    RECORD_VERSION,
+    QuoteRecord, RECORD_VERSION, check_asset, decode_swap_metadata, fetch_price_tiers, is_asset_id,
+    leg2_maxfee, quote_key,
 };
 use crate::rpc::{asset_layers, channel_asset, getinfo, leg2_path, leg2_rpc, new_rpc, rpc_path};
-use crate::State;
-use anyhow::{anyhow, Error};
+use anyhow::{Error, anyhow};
 use cln_plugin::Plugin;
+use cln_rpc::ClnRpc;
 use cln_rpc::model::requests::{
-    DatastoreMode, DatastoreRequest, DecodeRequest, ListdatastoreRequest, ListsendpaysRequest, XpayRequest,
+    DatastoreMode, DatastoreRequest, DecodeRequest, ListdatastoreRequest, ListsendpaysRequest,
+    XpayRequest,
 };
 use cln_rpc::model::responses::ListsendpaysPaymentsStatus;
 use cln_rpc::primitives::{Amount, Secret, Sha256};
-use cln_rpc::ClnRpc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -82,7 +83,10 @@ fn parse_msat(v: &Value) -> Option<u64> {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn secret_hex(s: Secret) -> Option<String> {
@@ -102,7 +106,10 @@ fn resolve_with_hex(preimage: Option<&str>) -> Value {
 }
 
 /// The quote record for `payment_hash` and its datastore generation.
-async fn lookup_quote(rpc: &mut ClnRpc, payment_hash: &str) -> Result<Option<(QuoteRecord, Option<u64>)>, Error> {
+async fn lookup_quote(
+    rpc: &mut ClnRpc,
+    payment_hash: &str,
+) -> Result<Option<(QuoteRecord, Option<u64>)>, Error> {
     let res = rpc
         .call_typed(&ListdatastoreRequest {
             key: Some(quote_key(payment_hash)),
@@ -110,7 +117,9 @@ async fn lookup_quote(rpc: &mut ClnRpc, payment_hash: &str) -> Result<Option<(Qu
         .await?;
     match res.datastore.into_iter().next() {
         Some(d) => {
-            let s = d.string.ok_or_else(|| anyhow!("quote record has no string value"))?;
+            let s = d
+                .string
+                .ok_or_else(|| anyhow!("quote record has no string value"))?;
             Ok(Some((serde_json::from_str(&s)?, d.generation)))
         }
         None => Ok(None),
@@ -159,7 +168,9 @@ async fn finalize(p: &Plugin<State>, payment_hash: &str, state: &str, preimage: 
                 preimage: preimage.clone().or(cur.preimage.clone()),
                 ..cur
             };
-            write_record(&mut rpc, payment_hash, &rec, Some(generation)).await.map(|_| ())
+            write_record(&mut rpc, payment_hash, &rec, Some(generation))
+                .await
+                .map(|_| ())
         }
         .await;
         match res {
@@ -185,7 +196,9 @@ enum Leg2<T> {
     WrongNode(String),
 }
 
-fn classify<T>(parts: impl IntoIterator<Item = (ListsendpaysPaymentsStatus, Option<T>)>) -> Leg2<T> {
+fn classify<T>(
+    parts: impl IntoIterator<Item = (ListsendpaysPaymentsStatus, Option<T>)>,
+) -> Leg2<T> {
     let (mut n, mut pending, mut odd) = (0, false, false);
     for (status, preimage) in parts {
         n += 1;
@@ -219,7 +232,7 @@ async fn leg2_status(p: &Plugin<State>, payment_hash: &str, rec: &QuoteRecord) -
                     "leg 2 was paid by node {want}, but the node now configured for {} is {}: \
                      restore its assetswap-remote to settle leg 1",
                     rec.to_asset, info["id"]
-                ))
+                ));
             }
             Err(e) => return Leg2::Unknown(e.to_string()),
         }
@@ -238,7 +251,11 @@ async fn leg2_status(p: &Plugin<State>, payment_hash: &str, rec: &QuoteRecord) -
         })
         .await
     {
-        Ok(res) => classify(res.payments.into_iter().map(|pm| (pm.status, pm.payment_preimage))),
+        Ok(res) => classify(
+            res.payments
+                .into_iter()
+                .map(|pm| (pm.status, pm.payment_preimage)),
+        ),
         Err(e) => Leg2::Unknown(format!("listsendpays: {e}")),
     }
 }
@@ -257,7 +274,13 @@ async fn leg2_status(p: &Plugin<State>, payment_hash: &str, rec: &QuoteRecord) -
 /// may close the channel to time leg 1 out on chain, and if leg 2 does
 /// complete, the preimage still claims it there. From `giveup_margin`
 /// blocks before leg 1 expires the wait is only logged as an error.
-async fn settle(p: &Plugin<State>, payment_hash: &str, cltv_expiry: u32, rec: &QuoteRecord, xpay_done: bool) -> Value {
+async fn settle(
+    p: &Plugin<State>,
+    payment_hash: &str,
+    cltv_expiry: u32,
+    rec: &QuoteRecord,
+    xpay_done: bool,
+) -> Value {
     let late_height = cltv_expiry.saturating_sub(giveup_margin(p.state().config.safety_blocks));
     let mut delay = POLL_MIN;
     let mut logged: Option<Instant> = None;
@@ -270,13 +293,21 @@ async fn settle(p: &Plugin<State>, payment_hash: &str, cltv_expiry: u32, rec: &Q
                 return resolve_with_hex(hex.as_deref());
             }
             Leg2::Failed { parts } => {
-                let xpay_may_send = !xpay_done && rec.paying_since.is_some_and(|t| now_unix() < t + XPAY_GRACE_SECS);
+                let xpay_may_send = !xpay_done
+                    && rec
+                        .paying_since
+                        .is_some_and(|t| now_unix() < t + XPAY_GRACE_SECS);
                 if !xpay_may_send {
-                    log::info!("assetswap: leg 2 for {payment_hash} failed ({parts} parts): failing leg 1");
+                    log::info!(
+                        "assetswap: leg 2 for {payment_hash} failed ({parts} parts): failing leg 1"
+                    );
                     finalize(p, payment_hash, "failed", None).await;
                     return fail_incorrect_details();
                 }
-                (format!("leg 2 has no live part ({parts} failed), xpay may still send"), false)
+                (
+                    format!("leg 2 has no live part ({parts} failed), xpay may still send"),
+                    false,
+                )
             }
             Leg2::Pending => ("leg 2 is pending".to_string(), false),
             Leg2::Unknown(e) => (format!("leg 2's status is unknown: {e}"), false),
@@ -285,7 +316,11 @@ async fn settle(p: &Plugin<State>, payment_hash: &str, cltv_expiry: u32, rec: &Q
 
         let height = async { getinfo(&mut new_rpc(p).await?).await }
             .await
-            .and_then(|i| i["blockheight"].as_u64().ok_or_else(|| anyhow!("getinfo has no blockheight")));
+            .and_then(|i| {
+                i["blockheight"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("getinfo has no blockheight"))
+            });
         let (why, error) = match height {
             Ok(h) if h >= u64::from(late_height) => (
                 format!(
@@ -294,7 +329,10 @@ async fn settle(p: &Plugin<State>, payment_hash: &str, cltv_expiry: u32, rec: &Q
                 ),
                 true,
             ),
-            Ok(h) => (format!("{why} (block {h}, leg 1 expires at {cltv_expiry})"), error),
+            Ok(h) => (
+                format!("{why} (block {h}, leg 1 expires at {cltv_expiry})"),
+                error,
+            ),
             Err(e) => (format!("{why} (block height unknown: {e})"), error),
         };
 
@@ -323,12 +361,21 @@ struct Inflight<'a> {
 
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
-        self.p.state().inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.hash);
+        self.p
+            .state()
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.hash);
     }
 }
 
 fn is_inflight(p: &Plugin<State>, hash: &str) -> bool {
-    p.state().inflight.lock().unwrap_or_else(|e| e.into_inner()).contains(hash)
+    p.state()
+        .inflight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(hash)
 }
 
 pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value, Error> {
@@ -377,7 +424,9 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     let cltv_expiry = match htlc.get("cltv_expiry").and_then(Value::as_u64) {
         Some(c) => c as u32,
         None => {
-            let h = getinfo(&mut rpc).await?["blockheight"].as_u64().unwrap_or(0) as u32;
+            let h = getinfo(&mut rpc).await?["blockheight"]
+                .as_u64()
+                .unwrap_or(0) as u32;
             h + cltv_expiry_relative
         }
     };
@@ -398,18 +447,22 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
             // From before "paying" existed: leg 2 may have been sent, on
             // the node configured for the asset (there's no other).
             "claimed" if rec.v < RECORD_VERSION => {
-                return Ok(settle(&p, &payment_hash, cltv_expiry, rec, false).await)
+                return Ok(settle(&p, &payment_hash, cltv_expiry, rec, false).await);
             }
             "claimed" => {
                 // Not ours now: a prior run claimed it and stopped before
                 // leg 2 (or "paying" would say so). Nothing was sent.
                 if !is_inflight(&p, &payment_hash) {
-                    log::info!("assetswap: {payment_hash} was claimed but leg 2 never attempted: failing leg 1");
+                    log::info!(
+                        "assetswap: {payment_hash} was claimed but leg 2 never attempted: failing leg 1"
+                    );
                     let failed = QuoteRecord {
                         state: "failed".into(),
                         ..rec.clone()
                     };
-                    if let Err(e) = write_record(&mut rpc, &payment_hash, &failed, Some(*generation)).await {
+                    if let Err(e) =
+                        write_record(&mut rpc, &payment_hash, &failed, Some(*generation)).await
+                    {
                         log::warn!("assetswap: couldn't mark quote {payment_hash} as failed: {e}");
                     }
                 }
@@ -435,7 +488,9 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     };
     // A new swap: only for a provider that lightningd won't outlive.
     if !p.state().provider {
-        log::info!("assetswap: leg 1 {payment_hash} for a swap, but we're not an important plugin: not taking it");
+        log::info!(
+            "assetswap: leg 1 {payment_hash} for a swap, but we're not an important plugin: not taking it"
+        );
         return Ok(fail_incorrect_details());
     }
     if check_asset(&meta.to_asset).is_err() {
@@ -481,7 +536,11 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     // on both and require at least its cheapest tier -- anything above
     // that is just extra profit, there's no fixed amount to match exactly.
     let cfg = &p.state().config;
-    let Some(maxfee_msat) = leg2_maxfee(to_amount_msat, cfg.leg2_maxfee_base_msat, cfg.leg2_maxfee_ppm) else {
+    let Some(maxfee_msat) = leg2_maxfee(
+        to_amount_msat,
+        cfg.leg2_maxfee_base_msat,
+        cfg.leg2_maxfee_ppm,
+    ) else {
         return Ok(fail_incorrect_details());
     };
     let Some(cost_msat) = to_amount_msat.checked_add(maxfee_msat) else {
@@ -495,7 +554,9 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
         return Ok(fail_incorrect_details());
     };
     let from_asset = chan_asset.as_deref().unwrap_or("lbtc");
-    let priced = match fetch_price_tiers(&mut rpc, &meta.to_asset, Some(from_asset), cost_msat).await {
+    let priced = match fetch_price_tiers(&mut rpc, &meta.to_asset, Some(from_asset), cost_msat)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             log::info!(
@@ -526,7 +587,13 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
 
     // CLTVs by time: leg 1's in this chain's blocks, leg 2's in its own.
     let s1 = block_seconds(&p, &priced.from_asset, &rpc_path(&p), &mut rpc).await;
-    let s2 = block_seconds(&p, &meta.to_asset, &leg2_path(&p, &meta.to_asset), &mut rpc2).await;
+    let s2 = block_seconds(
+        &p,
+        &meta.to_asset,
+        &leg2_path(&p, &meta.to_asset),
+        &mut rpc2,
+    )
+    .await;
     let (s1, s2) = match (s1, s2) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
@@ -572,7 +639,9 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     match (&payee, &leg1_node) {
         (Some(payee), Some(leg1_node)) if payee != &leg2_node && payee != leg1_node => {}
         _ => {
-            log::info!("assetswap: {payment_hash}: leg 2's invoice is ours (or has no payee): refused");
+            log::info!(
+                "assetswap: {payment_hash}: leg 2's invoice is ours (or has no payee): refused"
+            );
             return Ok(fail_incorrect_details());
         }
     }
@@ -584,7 +653,9 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
         match leg2_status(&p, &payment_hash, rec).await {
             Leg2::Failed { .. } => {}
             Leg2::Complete(pre) => {
-                log::info!("assetswap: {payment_hash}: an earlier leg 2 completed after all: resolving leg 1");
+                log::info!(
+                    "assetswap: {payment_hash}: an earlier leg 2 completed after all: resolving leg 1"
+                );
                 let hex = secret_hex(pre);
                 finalize(&p, &payment_hash, "complete", hex.clone()).await;
                 return Ok(resolve_with_hex(hex.as_deref()));
@@ -598,7 +669,11 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
 
     // Claim the hash (CAS): only one HTLC goes on to pay leg 2.
     let _inflight = {
-        p.state().inflight.lock().unwrap_or_else(|e| e.into_inner()).insert(payment_hash.clone());
+        p.state()
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(payment_hash.clone());
         Inflight {
             p: &p,
             hash: payment_hash.clone(),
@@ -632,7 +707,14 @@ pub(crate) async fn on_htlc_accepted(p: Plugin<State>, v: Value) -> Result<Value
     rec.state = "paying".into();
     rec.leg2_node = Some(leg2_node);
     rec.paying_since = Some(now_unix());
-    if let Err(e) = write_record(&mut rpc, &payment_hash, &rec, Some(Some(claimed_generation))).await {
+    if let Err(e) = write_record(
+        &mut rpc,
+        &payment_hash,
+        &rec,
+        Some(Some(claimed_generation)),
+    )
+    .await
+    {
         log::warn!("assetswap: {payment_hash}: couldn't record paying: {e}");
         finalize(&p, &payment_hash, "failed", None).await;
         return Ok(fail_incorrect_details());
@@ -675,11 +757,23 @@ mod tests {
     #[test]
     fn classify_parts() {
         assert_eq!(classify::<u8>([]), Leg2::Failed { parts: 0 });
-        assert_eq!(classify::<u8>([(FAILED, None), (FAILED, None)]), Leg2::Failed { parts: 2 });
-        assert_eq!(classify::<u8>([(FAILED, None), (PENDING, None)]), Leg2::Pending);
+        assert_eq!(
+            classify::<u8>([(FAILED, None), (FAILED, None)]),
+            Leg2::Failed { parts: 2 }
+        );
+        assert_eq!(
+            classify::<u8>([(FAILED, None), (PENDING, None)]),
+            Leg2::Pending
+        );
         // Any complete part settles it, even with others pending or failed.
-        assert_eq!(classify([(FAILED, None), (PENDING, None), (COMPLETE, Some(7u8))]), Leg2::Complete(7));
-        assert!(matches!(classify::<u8>([(COMPLETE, None)]), Leg2::Unknown(_)));
+        assert_eq!(
+            classify([(FAILED, None), (PENDING, None), (COMPLETE, Some(7u8))]),
+            Leg2::Complete(7)
+        );
+        assert!(matches!(
+            classify::<u8>([(COMPLETE, None)]),
+            Leg2::Unknown(_)
+        ));
     }
 
     #[test]
