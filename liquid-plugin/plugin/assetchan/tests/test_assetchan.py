@@ -261,9 +261,12 @@ def test_open_pay_close(node_factory, bitcoind):
     assert channel(l2, funding[l1])['to_us_msat'] == (PAY_UNITS + 1) * 1000
     assert channel(l3, funding[l2])['to_us_msat'] == PAY_UNITS * 1000
     assert channel(l1, lbtc12)['to_us_msat'] == 10**6 * 1000
-    # Paid: the plugin drops its note of the invoice's asset.
-    wait_for(lambda: l3.rpc.listdatastore(
-        key=['assetchan', 'invoice', inv['payment_hash']])['datastore'] == [])
+    # Paid: the plugin keeps its note of the invoice's asset (wallets read
+    # it), and l1 has one of the asset it paid in (listpays can't say).
+    assert only_one(l3.rpc.listdatastore(
+        key=['assetchan', 'invoice', inv['payment_hash']])['datastore'])['string'] == asset
+    assert only_one(l1.rpc.listdatastore(
+        key=['assetchan', 'pay', inv['payment_hash']])['datastore'])['string'] == asset
 
     # 2. An ordinary (L-BTC) invoice on l3 can't be paid in the asset: there
     #    is no L-BTC path to l3, and l3 refuses an HTLC that arrives on an

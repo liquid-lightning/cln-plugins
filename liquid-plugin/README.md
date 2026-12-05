@@ -28,7 +28,10 @@ rest, with an `elementsd` wallet that holds the assets.
   plugins tell each other about them in a custom message.
 
 After a unilateral close, core sweeps the asset outputs itself and pays the
-fees with L-BTC from CLN's own wallet, so keep some L-BTC there.
+fees with L-BTC from CLN's own wallet, so keep some L-BTC there. A core that
+instead hands each sweep to the plugin (the `asset_sweep` notification) gets
+it funded with L-BTC from the `elementsd` wallet, broadcast and fee-bumped
+until it confirms.
 
 ## Requirements
 
@@ -57,6 +60,9 @@ it reads.
 | `assetchan-max-fee-reserve` | 10000 | Largest L-BTC fee reserve (sat) we accept an asset channel with. |
 | `assetchan-default-fee-reserve` | 2000 | L-BTC fee reserve (sat) `assetchan-open` puts up by default. |
 | `assetchan-gossip-interval` | 300 | Seconds between two rounds of asset gossip. |
+| `assetchan-dual-fund-match` | 0 | Percent of what the opener puts into a dual-funded asset channel that we put in too, from `elementsd` (0: nothing). |
+| `assetchan-dual-fund-max` | 0 | Most units we put into one dual-funded asset channel (0: no limit). |
+| `assetchan-max-sweep-fee` | 20000 | Most L-BTC (sat) we pay for one asset sweep, with a core that hands sweeps to the plugin. |
 | `assetchan-close-to` | `elements` | Where our asset goes when a channel closes: a fresh address of the `elementsd` wallet (`elements`), or whatever core picks (`none`). |
 | `assetchan-elements-rpc` | from the `bitcoin-rpc*` settings | `elementsd`'s JSON-RPC as `http://user:password@host:port`. |
 | `assetchan-elements-wallet` | default wallet | The `elementsd` wallet to use. |
@@ -67,17 +73,24 @@ Amounts are in the asset's base units; on the wire one unit is 1000 msat.
 
 | Method | What it does |
 |---|---|
-| `assetchan-open` | Opens an asset channel to a connected peer, funded by the `elementsd` wallet |
+| `assetchan-open` | Opens an asset channel to a connected peer, funded by the `elementsd` wallet; with `dual_fund`, through open_channel2, where the peer may add some of the asset |
 | `assetchan-close` | Mutually closes a channel; our asset goes to the close address |
 | `assetchan-list` | Lists our asset channels |
 | `assetchan-funds` | Shows what the `elementsd` wallet holds |
+| `assetchan-listtransactions` | Lists the `elementsd` wallet's transactions, with the net change per asset and the fee |
+| `assetchan-listunspent` | Lists the `elementsd` wallet's unspent outputs, by asset |
 | `assetchan-send` | Sends units of an asset from the `elementsd` wallet to an address |
 | `assetchan-newaddr` | Returns a fresh unconfidential address of the `elementsd` wallet |
 | `assetchan-invoice` | Creates an invoice that must be paid in a given asset |
-| `assetchan-pay` | Pays an invoice in a given asset |
+| `assetchan-pay` | Pays an invoice in a given asset, and notes that asset under `assetchan/pay/<payment_hash>` in the datastore |
 | `assetchan-layer` | Returns the askrene layer that keeps a payment in one asset |
 | `assetchan-listchannels` | Lists gossiped channels with the asset each is in |
 | `assetchan-listgossip` | Lists the asset channels known from asset gossip |
+| `assetchan-sweeps` | Lists the asset sweeps the plugin is funding (only with a core that sends `asset_sweep`) |
+
+`assetchan-invoice` notes each invoice's asset under
+`assetchan/invoice/<payment_hash>`; the note stays after payment, so wallets
+can show which asset an invoice and a payment were in.
 
 ## Documentation
 
@@ -91,7 +104,8 @@ Some of these documents still use the paths the code had inside the CLN tree
 
 ## Tests
 
-`plugin/assetchan/tests/test_assetchan.py` uses Core Lightning's
+`plugin/assetchan/tests/test_assetchan.py` and `test_dualfund.py` (dual-funded
+asset channels, which need a core with Liquid dual funding) use Core Lightning's
 `pyln-testing` fixtures on Liquid regtest and needs a build of the CLN fork.
 `plugin/assetchan/run-tests.sh` runs it in Docker; it was written for the
 layout inside a CLN checkout. The developer edition runs the suite with
