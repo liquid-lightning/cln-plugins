@@ -7,7 +7,9 @@
 //! knobs around accepting it.
 
 use anyhow::{anyhow, Error};
-use cln_plugin::options::{DefaultIntegerConfigOption, DefaultStringConfigOption, StringArrayConfigOption};
+use cln_plugin::options::{
+    DefaultIntegerConfigOption, DefaultStringConfigOption, IntegerConfigOption, StringArrayConfigOption,
+};
 use cln_rpc::primitives::PublicKey;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,6 +52,18 @@ pub(crate) const OPT_MODE: DefaultStringConfigOption = DefaultStringConfigOption
     "\"client\" (default - create/pay asset invoices, read balances) or \"server\" \
      (the shared swap-provider node - only settles leg-1 HTLCs via htlc_accepted, \
      nothing else).",
+);
+
+/// Port of the AssetSwap gRPC service (`crate::grpc`). Unset: no gRPC.
+pub(crate) const OPT_GRPC_PORT: IntegerConfigOption = IntegerConfigOption::new_i64_no_default(
+    "assetswap-grpc-port",
+    "Port to serve the cln.assetswap.v1.AssetSwap gRPC service on, with cln-grpc's mTLS \
+     certificates. Unset (the default): no gRPC service.",
+);
+pub(crate) const OPT_GRPC_HOST: DefaultStringConfigOption = DefaultStringConfigOption::new_str_with_default(
+    "assetswap-grpc-host",
+    "127.0.0.1",
+    "Address the AssetSwap gRPC service binds to (default: loopback only, like grpc-host).",
 );
 
 pub(crate) const OPT_PROVIDER: StringArrayConfigOption = StringArrayConfigOption::new_str_arr_no_default(

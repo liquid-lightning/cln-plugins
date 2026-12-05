@@ -36,6 +36,8 @@ cargo build --release
 ```
 
 The binary is `target/release/assetswap-plugin`. Rust 1.85 or later is needed.
+The gRPC code is generated with a vendored `protoc`, so no system protobuf
+compiler is needed.
 `Cargo.toml` shows how to build against a CLN checkout's crates instead of the
 published ones.
 
@@ -57,6 +59,8 @@ lightningd --plugin=/path/to/assetswap-plugin \
 | `assetswap-block-seconds` | discovered | `asset:seconds`. Block time of the chain an asset is paid on. Leg 1's and leg 2's CLTVs are compared by time, not block count. Repeatable, one per asset. |
 | `assetswap-leg2-maxfee-ppm` | 5000 | Routing fee a provider allows leg 2, in parts per million of its amount. |
 | `assetswap-leg2-maxfee-base-msat` | 5000 | Fixed part of the routing fee a provider allows leg 2, in msat of leg 2's asset. |
+| `assetswap-grpc-port` | none | Port to serve the AssetSwap gRPC service on (see [gRPC](#grpc)). Unset: no gRPC service. |
+| `assetswap-grpc-host` | 127.0.0.1 | Address the gRPC service binds to. Use `0.0.0.0` to reach it from other hosts. |
 
 ## RPC
 
@@ -68,6 +72,28 @@ lightningd --plugin=/path/to/assetswap-plugin \
 | `assetbalances` | Lists this node's balance in live channels per asset, ordinary L-BTC channels under `lbtc` |
 
 All four are client-only (`assetswap-mode=client`).
+
+## gRPC
+
+With `assetswap-grpc-port` set, the plugin also serves
+`cln.assetswap.v1.AssetSwap` ([`proto/assetswap.proto`](proto/assetswap.proto)).
+cln-grpc serves only the RPC methods built into CLN, so plugin methods need a
+server of their own.
+
+The service uses cln-grpc's mTLS certificates (`ca.pem`, `server.pem` and
+`server-key.pem` in the network directory), so any client certificate that
+cln-grpc accepts works here too. On a node's first start the plugin waits up to
+a minute for cln-grpc to create them.
+
+| gRPC method | RPC method it calls |
+|---|---|
+| `AssetInvoice`, `QuoteAssetInvoice`, `PayAssetInvoice` | `assetinvoice`, `quoteassetinvoice`, `payassetinvoice` |
+| `ListAssetBalances` | `assetbalances`, plus `assetchan-funds` for the asset wallet when assetchan is loaded |
+| `NewAssetAddress`, `SendAsset`, `OpenAssetChannel` | `assetchan-newaddr`, `assetchan-send`, `assetchan-open` |
+| `ListAssetUtxos`, `ListAssetTransactions` | `assetchan-listunspent`, `assetchan-listtransactions` |
+
+The `assetchan-*` methods come from liquid-plugin's assetchan, which must be
+loaded for them to work.
 
 ## Tests
 

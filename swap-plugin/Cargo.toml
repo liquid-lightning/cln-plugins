@@ -20,10 +20,19 @@ log = { version = "0.4", features = ["std"] }
 log-panics = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs"] }
 
 cln-plugin = "0.7"
 cln-rpc = "0.7"
+
+# The AssetSwap gRPC service (src/grpc.rs).
+prost = "0.14"
+tonic = { version = "0.14", features = ["tls-ring", "transport"] }
+tonic-prost = "0.14"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
 
 # A repository of its own, not a member of the CLN workspace (also when a
 # build copies it under a CLN checkout).  To build against a CLN checkout's

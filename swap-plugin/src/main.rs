@@ -33,6 +33,7 @@ mod assetinvoice;
 mod balances;
 mod cltv;
 mod config;
+mod grpc;
 mod htlc;
 mod pay;
 mod protocol;
@@ -75,6 +76,8 @@ async fn main() -> Result<(), Error> {
         .option(config::OPT_BLOCK_SECONDS)
         .option(config::OPT_LEG2_MAXFEE_PPM)
         .option(config::OPT_LEG2_MAXFEE_BASE)
+        .option(config::OPT_GRPC_PORT)
+        .option(config::OPT_GRPC_HOST)
         // No ordering against contrib/assetchan's htlc_accepted hook:
         // assetchan only enforces its final-hop asset check on HTLCs for an
         // invoice of its own, and a leg 1 has none here, so whichever hook
@@ -112,6 +115,17 @@ async fn main() -> Result<(), Error> {
     };
 
     let mode = config::Mode::parse(&plugin.option(&config::OPT_MODE)?)?;
+
+    let grpc_bind = match plugin.option(&config::OPT_GRPC_PORT)? {
+        None => None,
+        Some(port) => {
+            let port = u16::try_from(port).map_err(|_| anyhow!("bad assetswap-grpc-port {port}"))?;
+            let host = plugin.option(&config::OPT_GRPC_HOST)?;
+            let ip: std::net::IpAddr =
+                host.parse().map_err(|e| anyhow!("bad assetswap-grpc-host {host}: {e}"))?;
+            Some(std::net::SocketAddr::new(ip, port))
+        }
+    };
 
     let providers: Vec<PublicKey> = plugin
         .option_str("assetswap-provider")?
@@ -183,7 +197,18 @@ async fn main() -> Result<(), Error> {
         provider,
     };
 
+    // The plugin's network directory: where cln-grpc keeps its certificates.
+    let network_dir = PathBuf::from(&plugin.configuration().lightning_dir);
     let plugin = plugin.start(state).await?;
+    if let Some(bind) = grpc_bind {
+        // A failed gRPC service is logged, not fatal: the swap hook must
+        // keep running.
+        tokio::spawn(async move {
+            if let Err(e) = grpc::serve(bind, &network_dir, rpc_file).await {
+                log::error!("assetswap: gRPC service stopped: {e:#}");
+            }
+        });
+    }
     plugin.join().await?;
     Ok(())
 }
