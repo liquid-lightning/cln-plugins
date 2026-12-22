@@ -18,8 +18,8 @@ version: "3"
 dotenv: [ci/lightning-fork.env]
 
 vars:
-  CRATES: swap-plugin pricetier-plugin
-  PLUGINS: swap-plugin pricetier-plugin liquid-plugin evm-plugin
+  CRATES: swap-plugin pricetier-plugin wakeup-plugin
+  PLUGINS: swap-plugin pricetier-plugin wakeup-plugin liquid-plugin evm-plugin
   LIGHTNING_DIR:
     sh: echo "${LIGHTNING_DIR:-{{.ROOT_DIR}}/.ci/lightning}"
   PYTHON:

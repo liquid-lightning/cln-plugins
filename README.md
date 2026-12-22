@@ -19,6 +19,7 @@ tests and licence.
 | [evm-plugin](evm-plugin/) | Python | Lightning channels on EVM chains, in ETH or an ERC-20 token |
 | [swap-plugin](swap-plugin/) | Rust | Cross-asset payments through a swap provider |
 | [pricetier-plugin](pricetier-plugin/) | Rust | Price quotes for asset swaps |
+| [wakeup-plugin](wakeup-plugin/) | Rust | Holds an HTLC for a stopped ember node while ember wakes it |
 
 ## How they fit together
 
@@ -29,6 +30,9 @@ tests and licence.
 - **pricetier-plugin** is the pricing policy the swap plugin asks for a price.
   It runs on the same node, and any plugin with the same `pricetiers` RPC
   method can replace it.
+- **wakeup-plugin** runs on the swap provider: when an HTLC is to be forwarded
+  to a user node that ember stopped for being idle, it asks ember to start
+  that node and forwards once it is back.
 
 See each plugin's README for its requirements, options and RPC methods.
 
@@ -63,6 +67,7 @@ plugin directory:
 |---|---|
 | `cln-swap-plugin` | `assetswap-plugin` |
 | `cln-pricetier-plugin` | `pricetiers-plugin` |
+| `cln-wakeup-plugin` | `wakeup-plugin` |
 | `cln-liquid-plugin` | `assetchan.py`, `elements.py`, `pset.py` |
 | `cln-evm-plugin` | `evmbackend.py`, `evmindex.py`, `evm.py`, `btc.py` |
 
