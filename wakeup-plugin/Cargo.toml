@@ -1,0 +1,40 @@
+[package]
+name = "cln-wakeup"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Holds an HTLC to forward to a peer that isn't connected while ember wakes that node, then forwards it"
+homepage = "https://github.com/liquid-lightning/cln-plugins"
+repository = "https://github.com/liquid-lightning/cln-plugins"
+rust-version = "1.85.0"
+
+[[bin]]
+name = "wakeup-plugin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+log = { version = "0.4", features = ["std"] }
+log-panics = "2"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+cln-plugin = "0.7"
+cln-rpc = "0.7"
+
+# ember-server's Wake service (src/wake.rs).
+prost = "0.14"
+tonic = { version = "0.14", features = ["tls-ring", "transport"] }
+tonic-prost = "0.14"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+# A repository of its own, not a member of the CLN workspace (also when a
+# build copies it under a CLN checkout).  To build against a CLN checkout's
+# crates instead of the published ones:
+#   cargo build --config 'patch.crates-io.cln-plugin.path="/path/to/lightning/plugins"' \
+#               --config 'patch.crates-io.cln-rpc.path="/path/to/lightning/cln-rpc"'
+[workspace]

@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+// Wakes a stopped (idle-reaped) user node so an HTLC the swap-service node is
+// holding for it can be forwarded. Called only by the swap node's
+// wakeup-plugin, over ember-server's internal mTLS listener, with the
+// client certificate `ember-cli gen-swap-certs` issues (CN ember-swap-waker).
+// Vendored from ember/proto/ember/wake.proto: keep both the same.
+package ember.wake.v1;
+
+service Wake {
+  // Returns once the node is running and connected to the swap service, or
+  // fails with DEADLINE_EXCEEDED when `timeout_ms` runs out, NOT_FOUND when
+  // no ember node has this Lightning node ID.
+  rpc WakeNode(WakeNodeRequest) returns (WakeNodeResponse);
+}
+
+message WakeNodeRequest {
+  // The node's Lightning node ID (33-byte compressed pubkey).
+  bytes node_id = 1;
+  // How long the caller will wait, in milliseconds. ember caps it at 60000.
+  uint32 timeout_ms = 2;
+}
+
+enum WakeState {
+  WAKE_STATE_UNSPECIFIED = 0;
+  // The node was already running; ember (re)connected it to the swap node.
+  WAKE_STATE_ALREADY_RUNNING = 1;
+  // The node was stopped and ember started it.
+  WAKE_STATE_WOKEN = 2;
+}
+
+message WakeNodeResponse {
+  WakeState state = 1;
+  // Time from the request to the node being running and connected.
+  uint64 wake_ms = 2;
+}

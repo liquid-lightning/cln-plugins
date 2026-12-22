@@ -45,6 +45,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     ci/cargo.sh pricetier-plugin build --release \
  && install -D -m 755 pricetier-plugin/target/release/pricetiers-plugin /out/pricetiers-plugin
 
+FROM rust-build AS wakeup-build
+COPY wakeup-plugin wakeup-plugin
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/wakeup-plugin/target \
+    ci/cargo.sh wakeup-plugin build --release \
+ && install -D -m 755 wakeup-plugin/target/release/wakeup-plugin /out/wakeup-plugin
+
 # --- the images ----------------------------------------------------------------
 # assetswap-plugin
 FROM scratch AS swap-plugin
@@ -53,6 +60,10 @@ COPY --from=swap-build /out/ /plugins/
 # pricetiers-plugin
 FROM scratch AS pricetier-plugin
 COPY --from=pricetier-build /out/ /plugins/
+
+# wakeup-plugin
+FROM scratch AS wakeup-plugin
+COPY --from=wakeup-build /out/ /plugins/
 
 # assetchan.py and the modules it imports from its own directory
 FROM scratch AS liquid-plugin
