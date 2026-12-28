@@ -107,7 +107,7 @@ and need a checkout of the CLN fork. Point `LIGHTNING_SRC` at it, or
 
 ## Related repositories
 
-- [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) with the asset-channel core changes
+- [Core Lightning fork](https://github.com/liquid-lightning/lightning) with the asset-channel core changes
 - [liquid-plugin](https://github.com/liquid-lightning/liquid-plugin), the Liquid asset-channel plugin
 - [evm-plugin](https://github.com/liquid-lightning/evm-plugin), the EVM backend plugin
 - [pricer-plugin](https://github.com/liquid-lightning/pricer-plugin), the pricing policy this plugin calls

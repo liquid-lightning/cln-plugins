@@ -97,7 +97,7 @@ without pushing.
 
 ## Related repositories
 
-- [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) with the asset-channel core changes
+- [Core Lightning fork](https://github.com/liquid-lightning/lightning) with the asset-channel core changes
 - [utxo-contract](https://github.com/liquid-lightning/utxo-contract), the EVM contract that evm-plugin talks to
 - [dashboard](https://github.com/liquid-lightning/dashboard), a web page for the nodes
 

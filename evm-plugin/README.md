@@ -77,7 +77,7 @@ Docker. It and some comments were written for the layout inside a CLN checkout
 ## Related repositories
 
 - [utxo-contract](https://github.com/liquid-lightning/utxo-contract), the contract this plugin talks to
-- [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning)
+- [Core Lightning fork](https://github.com/liquid-lightning/lightning)
 - [swap-plugin](https://github.com/liquid-lightning/swap-plugin), for cross-asset payments
 - [dashboard](https://github.com/liquid-lightning/dashboard), a web page for the nodes
 
