@@ -19,8 +19,9 @@ This file is the spec the POC follows. Step 0 commits it verbatim as
    invoices and routing inherit it. No per-HTLC asset field anywhere. Multi-asset =
    multiple channels (and, on single-coin chains, multiple networks/nodes).
 2. **Core = transaction protocol only.** The daemons (`openingd`/`channeld`/`closingd`/
-   `onchaind`/`hsmd`) must know the asset to build and sign valid txs; nothing else goes
-   in core. Policy, wallet, UX, routing, invoices → plugin.
+   `onchaind`/`hsmd`) must know the asset to build and sign valid txs, and lightningd's
+   wallet keeps the asset coins it finds in the blocks it reads anyway (§10); nothing else
+   goes in core. Policy, spending assets, UX, routing, invoices → plugin.
 3. **Reuse upstream mechanisms.** Asset channels use upstream's
    `option_anchors_zero_fee_htlc_tx` channel type, so zero-fee HTLC txs, the
    `SIGHASH_SINGLE|ANYONECANPAY` signing, the "add wallet UTXOs to pay the fee" path
@@ -133,7 +134,7 @@ Explicit (unblinded) outputs only.
   `consider_onchain_htlc_tx_rebroadcast`, `wallet_utxo_boost`), until it is mined;
   without L-BTC in the wallet it logs that and retries every block. `to_remote` is
   swept the same way, from the `onchaind_add_utxo` notification upstream hands the
-  wallet (which can't hold assets); onchaind doesn't wait for that sweep, so
+  wallet (which would spend it as L-BTC); onchaind doesn't wait for that sweep, so
   lightningd keeps the channel (and the sweep's rebroadcasting) until it is mined, even
   once onchaind is done with everything else. No plugin is on this path. (An earlier version had
   the plugin fund sweeps from elementsd, through SIGHASH_SINGLE|ANYONECANPAY signatures
@@ -171,10 +172,9 @@ Explicit (unblinded) outputs only.
   or a swap plugin, decides). Core starts no asset channel without the plugin's feature
   bit (`peer_start_channeld`), and the plugin runs only as an `important-plugin` (it
   disables itself otherwise, which drops the bit), so lightningd stops if it dies.
-- **Operational**: every node holding asset channels needs some L-BTC in CLN's own
-  wallet (`newaddr`, then fund it: core pays sweep and HTLC-tx fees with it) and some
-  unblinded L-BTC in its elementsd wallet (to fund opens), and sets a close address
-  (its elementsd wallet) so swept assets are spendable.
+- **Operational**: every node holding asset channels needs some L-BTC in its wallet
+  (`newaddr`, then fund it): it pays for opens, sends, sweeps and HTLC txs. Assets come
+  back to the same wallet at close, as L-BTC does (§10).
 
 ## 4. CLN core delta ("small improvements")
 
@@ -202,7 +202,7 @@ an asset channel only runs while the plugin's feature bit is set. Everything els
 plugin's: it turns asset channels on (it offers the feature bit, and the anchors bit on
 Elements; core negotiates them only then), keeps forwards within an asset, picks the
 assets (`assetchan-asset`), polices fee reserves, funds channels
-from elementsd, ties invoices to assets, checks the asset of incoming payments, routes
+from lightningd's wallet (§10), ties invoices to assets, checks the asset of incoming payments, routes
 payments over channels of the right asset, and pays for, broadcasts and bumps the
 sweeps of asset outputs after a unilateral close (core signs them, the plugin can't:
 it has no channel keys). That makes the plugin part of a node's safety: a sweep with a
@@ -230,28 +230,24 @@ build context and in `run-tests.sh`.
 - **elementsd client**: stdlib `urllib`; credentials from `listconfigs`
   (`bitcoin-rpcuser/-rpcconnect/-rpcport`; `bitcoin-rpcpassword` is concealed as `...`,
   so the plugin reads it back from the config file line `listconfigs` points at, or
-  needs the override); override `assetchan-elements-rpc=http://user:pw@host:port`,
-  wallet `assetchan-elements-wallet`.
+  needs the override); override `assetchan-elements-rpc=http://user:pw@host:port`.
+  No wallet: it makes and converts PSETs, blinds, and broadcasts sweeps.
 - **Options**: `assetchan-min-fee-reserve` (1000), `assetchan-max-fee-reserve` (10000),
-  `assetchan-default-fee-reserve` (2000), `assetchan-close-to` (`elements`|`none`).
+  `assetchan-default-fee-reserve` (2000).
   `assetchan-asset` (multi): the assets we open and accept channels in.
+  `assetchan-elements-wallet`, `assetchan-migrate-wallet`: moving out of an elementsd
+  wallet (§10).
 - **RPCs**:
   - `assetchan-open id amount asset [fee_reserve] [announce=false] [close_to]`:
-    `fundchannel_start(asset=, fee_reserve=, close_to=<elementsd unconfidential addr>)`
-    → an **explicit** funding transaction: one unblinded UTXO of the asset and one of
-    L-BTC (`listunspent`; if the wallet has none big enough it pays itself one with
-    `sendtoaddress` to an unconfidential address first — a transaction with blinded
-    inputs can't have all-explicit outputs), `createpsbt([asset_in, lbtc_in], [{addr:
-    units, "asset": id}, {addr: reserve}, asset change, L-BTC change, {"fee": ...}])`
-    (the shape Liquid testnet case T1 proved) → `walletprocesspsbt` → `finalizepsbt`
-    → `decoderawtransaction` sanity (outputs 0/1 explicit, right asset/amount/script)
-    → `fundchannel_complete(withhold=false)` → `sendrawtransaction`; on failure
-    `fundchannel_cancel` + `lockunspent`. `walletcreatefundedpsbt` was dropped: it
-    places change at a random position (which can land between outputs n and n+1)
-    and blinds it.
+    `fundchannel_start(asset=, fee_reserve=, close_to=)` → an **explicit** funding
+    transaction: coins of lightningd's wallet in the asset and in L-BTC
+    (`listfunds`, reserved with `reserveinputs`), `createpsbt` with the asset at output
+    0, the reserve at 1, then the changes and the fee (the shape Liquid testnet case T1
+    proved), checks these outputs → `fundchannel_complete` → `signpsbt` →
+    `sendpsbt`; on failure `fundchannel_cancel` + `unreserveinputs`.
   - `assetchan-close id [destination]`, `assetchan-list [asset]`, `assetchan-funds`
-    (elementsd balances + channel balances), `assetchan-send addr asset amount`,
-    `assetchan-newaddr`.
+    (wallet balances + channel balances), `assetchan-send addr asset amount`,
+    `assetchan-listunspent`, `assetchan-listtransactions`, `assetchan-newaddr`: §10.
   - `assetchan-invoice amount asset label desc [expiry]`: POC = `invoice` with
     `exposeprivatechannels=[our channels in the asset]` (explicit hints: core would
     otherwise hint channels in any asset, and none through a peer without public
@@ -267,7 +263,7 @@ build context and in `run-tests.sh`.
     off asset channels. `assetchan-listchannels [asset]` is `listchannels` with that
     classification.
 - **Hooks**: `openchannel` — reject if asset not allowed or reserve outside
-  [min,max], else `continue` with `close_to`; `htlc_accepted` — on a forward, the
+  [min,max], else `continue`; `htlc_accepted` — on a forward, the
   outgoing channel must be in the incoming one's asset (§3 Invariants); at the final hop
   the incoming channel's asset (cache from `listpeerchannels` by scid/alias) must equal the invoice's
   asset, else `fail` with `temporary_channel_failure` (no `channel_update`): the payer
@@ -290,9 +286,9 @@ Branch: `git checkout -b asset-channels master`. Commits:
 3. **C6 + C7**.
 4. **Plugin v0** (open/list/close/invoice/pay, `openchannel` + `htlc_accepted` hooks) and
    `tests/test_assetchan.py::test_open_pay_close`: A–B–C on `liquid-regtest`, asset
-   channels A–B and B–C funded by elementsd, L-BTC channel A–B alongside, asset invoice
+   channels A–B and B–C, L-BTC channel A–B alongside, asset invoice
    on C paid from A (2 hops, route hint), wrong-asset payment refused, mutual close,
-   assets land at the elementsd close addresses. Harness pieces reused from
+   assets land in the nodes' wallets. Harness pieces reused from
    `tests/test_liquid_asset_poc.py` (`explicit_tx`, `unconfidential`, `explicit_utxo`).
 5. **C5** + `test_unilateral_close[opener|peer]` (no HTLC in flight),
    `test_htlc_onchain[timeout|success-payer|payee]` (an HTLC in flight, resolved by
@@ -327,7 +323,7 @@ Reuse map (`git show liquid-merged:<path>`): `common/liquid_asset.[ch]`,
   (the `_via_dns` variant needs name resolution the container lacks).
 - On-chain (elements-cli): funding vout 0 asset/units, vout 1 L-BTC/reserve, same script,
   both explicit; commitment has two inputs, anchors in L-BTC, fee output = reserve −
-  anchors; sweeps pay fees from elementsd's L-BTC; assets at close addresses.
+  anchors; sweeps pay fees from the wallet's L-BTC; assets at close addresses.
 - Real Liquid testnet: `contrib/assetchan/nodes.sh` runs nodes from this tree against
   a testnet elementsd (`ASSETCHAN_NETWORK=liquid-regtest` for a regtest one, where it
   also mines); `contrib/assetchan/TESTNET.md` records the run of all the cases above
@@ -422,3 +418,132 @@ Reviewed by three models independently (and the hook question by four); what cha
   can't spend an asset output); hsmd advertises `hsmd_sign_funding_sibling_input` and
   lightningd won't start offering asset channels with a signer that lacks it; closingd has no
   "trimmed" close variant for asset channels; `payassetinvoice` waits until leg 1 settles.
+
+## 9. Dual funding (open_channel2)
+
+Asset channels, and ordinary L-BTC channels, can be opened with the
+interactive protocol (`experimental-dual-fund` on both nodes), where the peer
+may put funds in too. The channel that comes out is the same as §3's: one
+asset per channel, the asset funding at output n, the opener's L-BTC fee
+reserve at n+1; only the funding transaction is built together.
+
+**Elements, for any v2 open** (upstream never ran dual funding on Liquid; its
+tests skip it there):
+- The fee is an explicit output with an empty script, which isn't a standard
+  script to send in `tx_add_output`. Neither side sends it: once the
+  construction is complete both add it the same way, last, as whatever the
+  fee asset's inputs leave over its outputs, under serial_id `UINT64_MAX`,
+  which a peer may not use (`psbt_set_elements_fee_output`,
+  `common/psbt_open.c`). The opener's wallet PSBT comes with a fee output of
+  its own: it stays out of the changeset, and the spender plugin replaces it
+  in the roll-up and the per-peer PSBTs, or their txids would differ.
+- A received input must be explicit; its asset and value go in the PSBT
+  input's witness UTXO (from `prevtx`), where fee and balance accounting look.
+- The wallet adds the non-witness UTXO on Elements too (`tx_add_input` sends
+  the whole previous tx); v2 channels close to P2WPKH as v1 ones do (no P2TR
+  on Elements).
+
+**Asset channels.**
+- `open_channel2` TLVs `channel_asset` (4243) and `fee_reserve` (4245), as
+  `open_channel`'s; `accept_channel2` echoes `channel_asset` (4243) or the
+  open fails. Both `funding_satoshis` are units of the asset. Same gate as v1:
+  the accepter's plugin must offer `option_channel_asset`, the type must have
+  anchors. No `request_funds`/`will_fund` (a lease fee can't be paid in the
+  asset) and no RBF (`tx_init_rbf`, `openchannel_bump`) for asset channels.
+- `tx_add_output` gets a TLV stream: `output_asset` (4243) is the 33-byte
+  explicit tag of an output in another asset than the fee asset (the funding
+  output, the sides' asset change). Splicing (common/interactivetx.c) refuses
+  it.
+- The opener adds the funding output in the asset and the fee reserve in
+  L-BTC to the same 2-of-2, under its serial_ids f and f+2: sorted by
+  serial_id the reserve directly follows the funding output unless the peer
+  used f+1, and both sides fail a transaction where it doesn't
+  (`find_funding_txout`).
+- Balances (`check_balances`): fees, and each side's fee check, are in L-BTC
+  only. Every other asset is tallied per side, and what a side puts in of it
+  must come out again: as outputs, or (the channel's asset) its funding
+  amount. The reserve is an opener output in L-BTC.
+- Commitments as v1: `commitment_signed` carries `fee_reserve_sig` (4241),
+  hsmd signs that input with `hsmd_sign_funding_sibling_input`; also when dualopend
+  resends them on reconnect (`dualopend_reinit` carries the asset).
+- Settings as v1 (`asset_channel_config`): a dust limit of one unit, and at most half
+  the HTLCs the reserve pays for, on each side; `dualopend_commit_ready` tells
+  lightningd, which saves them. The funding tx's own L-BTC outputs keep the chain's dust
+  limit.
+- lightningd: `openchannel_init asset= fee_reserve=` (amount in units, which
+  the PSBT's inputs in the asset must cover); the `openchannel2` hook payload
+  has `asset` and `fee_reserve_msat`; the channel keeps its asset from the
+  offer, so the DB, the funding watch (in the asset, with the reserve) and
+  channeld are §4's. A plugin answering `openchannel2` without a PSBT no
+  longer drops one an earlier plugin gave, and funder leaves asset offers
+  alone (it only funds in L-BTC).
+
+**Plugin.** `assetchan-open ... dual_fund=true`: coins of lightningd's wallet
+(the asset, and L-BTC for the reserve and the opener's fee share) and change
+go into `openchannel_init`'s PSBT (`createpsbt`, `utxoupdatepsbt`, plus the
+previous txs, `pset.py`); `openchannel_update` until the commitments are
+secured; `signpsbt` for our inputs of core's PSBT; `openchannel_signed`. The
+accepter's plugin (`openchannel2` hook) applies the same checks as for
+`openchannel`, and puts `assetchan-dual-fund-match` percent of the opener's
+amount (at most `assetchan-dual-fund-max`) in from its wallet; it signs in
+`openchannel2_sign`, and unreserves its inputs on `channel_open_failed`.
+
+Tests: `tests/test_dualfund_liquid.py` in the core repository (L-BTC channel funded
+by both sides), and here `tests/test_dualfund.py` (asset channel funded by both, by
+one, refused, reconnected while exchanging signatures, force-closed and swept).
+
+## 10. Asset coins in lightningd's wallet
+
+lightningd holds a node's assets the way it holds its L-BTC: no elementsd
+wallet, one seed, one L-BTC balance that pays every fee.
+
+**Core** finds the coins; it never spends them by itself.
+- Both block readers (chaintopology, and bwatch) already look at every output
+  that pays one of our scripts. On Elements an explicit output in another
+  asset is now recorded too: `our_outputs.asset` and `asset_units` (two
+  database migrations), with 0 sat, so nothing that sums or selects sats sees
+  it. Blinded outputs are ignored, as before: we have no blinding keys.
+- L-BTC coin selection, `withdraw all`, invoices paid on chain and the
+  accounts skip asset coins; `utxopsbt` refuses them ("holds asset ...").
+- `listfunds` lists them as `asset_outputs` (Elements only), apart from
+  `outputs`, whose readers take amounts for sats. `reserveinputs`, `signpsbt`
+  and `sendpsbt` take them as any coin: that is all spending them takes.
+- Reorgs, rescans and restores from the seed work as for L-BTC.
+
+**Plugin** spends them. `fund()` picks coins for an asset amount, an L-BTC
+amount and the fee; `fund_reserved()` reserves them, so nothing else in
+lightningd takes them; `signpsbt` and `sendpsbt` do the rest, and a failure
+gives them back. Change below 546 sat goes to the fee.
+- `assetchan-send` to a confidential address: elementsd blinds without a wallet
+  (`rawblindrawtransaction`). Unblinded inputs only balance if two outputs are
+  blinded, so a second one, of 0 sat to `OP_RETURN`, goes along: 2,600 vB
+  instead of 440.
+- `assetchan-listtransactions` is made from lightningd's records. Its `fee` is
+  0: lightningd's own `listtransactions` has the fee, and the app adds the two.
+- `assetchan-listunspent` lists asset coins only; `listfunds` has the L-BTC.
+- It checks what a funding transaction pays the channel (`funding_outnum`) before it
+  hands it to `fundchannel_complete`.
+- Channels close, and core's sweeps go, to an address of the same wallet, so what they
+  bring back is found as any other coin.
+
+**Moving out of an elementsd wallet.** Before this, elementsd's wallet
+`assetchan-elements-wallet` held the assets and an L-BTC balance of its own.
+- With `assetchan-migrate-wallet` (only for a wallet that is this node's alone)
+  the plugin moves everything in it to lightningd's wallet, at most 200 coins
+  per transaction. The fee is that wallet's L-BTC, or ours if it has too little.
+  It copies the history to the datastore (`assetchan/history`), keeps moving
+  what channels from before still close to it, and unloads it once it is empty
+  and no channel needs it. It never deletes it. Later payments to its addresses
+  are found at the next start.
+- Blinded coins only balance against a blinded output (0 sat to `OP_RETURN`
+  again), except all the coins one transaction blinded, whose blinders add up to
+  0: elementsd then blinds nothing, and the output stays explicit.
+- Without the flag nothing moves by itself; `assetchan-migrate asset amount`
+  moves an amount by hand.
+- Going back: `lightning-downgrade --to-db-version=290` drops the asset columns.
+  The coins stay where they are, at lightningd's addresses, invisible to the
+  older version until it is upgraded again. Move them out first if they are
+  needed meanwhile.
+
+Tests: `tests/test_asset_wallet.py` in the core repository, and here
+`tests/test_assetchan_wallet.py`.

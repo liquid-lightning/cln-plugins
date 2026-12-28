@@ -1,14 +1,15 @@
 """Just enough of Elements' PSET (BIP 370 PSBTv2 with Elements fields) for
-dual-funded asset channels: a PSET is a list of key-value maps (global, one
-per input, one per output), and the plugin only ever adds or copies whole
-entries between two PSETs of the same transaction.
+the plugin: a PSET is a list of key-value maps (global, one per input, one
+per output), to which it only adds a field or two:
 
 - core sends each input's previous transaction over the wire
-  (`tx_add_input`), so it wants the non-witness UTXO, which elementsd's
-  `walletprocesspsbt` may leave out: add_prev_txs() puts it in;
-- elementsd signs our inputs of the funding transaction core built, but may
-  drop or rewrite core's own fields doing so (its serial_ids): copy_finals()
-  takes just the finished scriptSigs and witnesses back into core's PSET.
+  (`tx_add_input`) when a channel is dual-funded, so it wants the
+  non-witness UTXO of each: add_prev_txs() puts it in;
+- elementsd can't make a PSET of a transaction with confidential outputs
+  that anybody takes (`converttopsbt` drops their proofs, and can't know whom
+  they were blinded for), and lightningd wants to see what's in them, too:
+  add_blinding() adds them to a PSET of the transaction before it was blinded;
+- witness() reads the finished witness of an input back out.
 """
 import base64
 
@@ -22,6 +23,14 @@ IN_PREVIOUS_TXID = b'\x0e'
 IN_OUTPUT_INDEX = b'\x0f'
 GLOBAL_INPUT_COUNT = b'\x04'
 GLOBAL_OUTPUT_COUNT = b'\x05'
+# Elements' own fields: proprietary keys of the "pset" kind (ELIP 100)
+OUT_VALUE_COMMITMENT = b'\xfc\x04pset\x01'
+OUT_ASSET_COMMITMENT = b'\xfc\x04pset\x03'
+OUT_VALUE_RANGEPROOF = b'\xfc\x04pset\x04'
+OUT_SURJECTION_PROOF = b'\xfc\x04pset\x05'
+OUT_BLINDING_PUBKEY = b'\xfc\x04pset\x06'
+OUT_ECDH_PUBKEY = b'\xfc\x04pset\x07'
+OUT_BLINDER_INDEX = b'\xfc\x04pset\x08'
 
 
 class PsetError(Exception):
@@ -112,6 +121,9 @@ class Pset:
         txid = self._get(m, IN_PREVIOUS_TXID)[::-1].hex()
         return txid, int.from_bytes(self._get(m, IN_OUTPUT_INDEX), 'little')
 
+    def prevouts(self):
+        return [self.prevout(n) for n in range(len(self.inputs))]
+
 
 def add_prev_txs(b64, raw_tx):
     """b64 with every input's non-witness UTXO filled in, raw_tx(txid)
@@ -125,22 +137,34 @@ def add_prev_txs(b64, raw_tx):
     return p.b64()
 
 
-def copy_finals(dest_b64, signed_b64, outpoints):
-    """dest_b64 with the final scriptSig and witness of each input spending
-    one of outpoints ({(txid, vout)}) copied from signed_b64, a PSET of the
-    same transaction.  Raises PsetError if one isn't finished there."""
-    dest, signed = Pset(dest_b64), Pset(signed_b64)
-    finals = {}
-    for n, m in enumerate(signed.inputs):
-        fin = [(k, v) for k, v in m if k in (IN_FINAL_SCRIPTSIG, IN_FINAL_SCRIPTWITNESS)]
-        if fin:
-            finals[signed.prevout(n)] = fin
-    for n, m in enumerate(dest.inputs):
-        op = dest.prevout(n)
-        if op not in outpoints:
-            continue
-        if op not in finals:
-            raise PsetError('input {}:{} not signed'.format(*op))
-        for k, v in finals[op]:
-            Pset._set(m, k, v)
-    return dest.b64()
+def add_blinding(b64, tx, keys):
+    """b64, a PSET of tx (an elements.Tx) before some of its outputs were
+    blinded, with these outputs as they are in tx: {their number: the key
+    (hex) they are blinded for}."""
+    p = Pset(b64)
+    for n, key in keys.items():
+        o = tx.outputs[n]
+        surjection, rangeproof = o.proofs
+        for field, val in ((OUT_VALUE_COMMITMENT, o.value), (OUT_ASSET_COMMITMENT, o.asset),
+                           (OUT_VALUE_RANGEPROOF, rangeproof), (OUT_SURJECTION_PROOF, surjection),
+                           (OUT_BLINDING_PUBKEY, bytes.fromhex(key)), (OUT_ECDH_PUBKEY, o.nonce),
+                           # An input's number, but libwally takes 0 for none.
+                           (OUT_BLINDER_INDEX, (1).to_bytes(4, 'little'))):
+            Pset._set(p.outputs[n], field, val)
+    return p.b64()
+
+
+def witness(b64, n):
+    """Input n's finished (scriptSig, witness stack); PsetError if there is none."""
+    m = dict(Pset(b64).inputs[n])
+    if IN_FINAL_SCRIPTWITNESS not in m:
+        raise PsetError('input {} not signed'.format(n))
+    raw = m[IN_FINAL_SCRIPTWITNESS]
+    count, i = _varint(raw, 0)
+    stack = []
+    for _ in range(count):
+        size, i = _varint(raw, i)
+        stack.append(raw[i:i + size])
+        i += size
+    # The scriptSig field holds the script itself.
+    return m.get(IN_FINAL_SCRIPTSIG, b''), stack

@@ -11,12 +11,11 @@ service AssetSwap {
 	rpc QuoteAssetInvoice(QuoteAssetInvoiceRequest) returns (QuoteAssetInvoiceResponse) {}
 	rpc PayAssetInvoice(PayAssetInvoiceRequest) returns (PayAssetInvoiceResponse) {}
 	rpc ListAssetBalances(ListAssetBalancesRequest) returns (ListAssetBalancesResponse) {}
-	// The node's on-chain asset wallet: its own elementsd wallet
-	// (assetchan.py's assetchan-elements-wallet, one per node). CLN's own
-	// wallet only ever holds L-BTC - it skips every other asset's outputs.
+	// The node's on-chain assets: they are in CLN's own wallet, next to its
+	// L-BTC, which pays the fees (assetchan.py).
 	rpc NewAssetAddress(NewAssetAddressRequest) returns (NewAssetAddressResponse) {}
 	rpc SendAsset(SendAssetRequest) returns (SendAssetResponse) {}
-	// An asset channel funded from that same wallet (assetchan-open).
+	// An asset channel funded from the same wallet (assetchan-open).
 	rpc OpenAssetChannel(OpenAssetChannelRequest) returns (OpenAssetChannelResponse) {}
 	// That wallet's unspent outputs (assetchan-listunspent), unconfirmed
 	// included.
@@ -92,9 +91,9 @@ message AssetBalance {
 
 message ListAssetBalancesResponse {
 	repeated AssetBalance balances = 1;
-	// L-BTC in the asset wallet - what pays on-chain fees for asset sends
-	// and asset channel opens (Liquid fees are always L-BTC). Topped up
-	// by sending L-BTC to a NewAssetAddress address.
+	// L-BTC in the node's wallet - what pays on-chain fees for asset sends
+	// and asset channel opens (Liquid fees are always L-BTC). The same
+	// coins as the node's on-chain balance: don't add the two up.
 	uint64 asset_wallet_lbtc_msat = 2;
 }
 

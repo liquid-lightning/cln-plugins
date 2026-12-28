@@ -2,9 +2,9 @@
 
 `assetchan` is the plugin half of Lightning asset channels on Liquid: channels
 whose funds are a Liquid issued asset instead of L-BTC. The
-[Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) knows a
-channel's asset and builds and signs its transactions. This plugin does the
-rest, with an `elementsd` wallet that holds the assets.
+[Core Lightning fork](https://github.com/liquid-lightning/lightning) knows a
+channel's asset, builds and signs its transactions, and keeps the node's assets
+in its wallet, next to its L-BTC. This plugin does the rest.
 
 > **Status: MVP, not production ready.** This is open-source code for
 > testnets. It has not been audited, it has known open issues, and it must not
@@ -14,12 +14,12 @@ rest, with an `elementsd` wallet that holds the assets.
 
 - **Turns asset channels on.** Core only takes them when a plugin offers their
   feature bit, and the plugin decides which assets (`assetchan-asset`).
-- **Opens channels.** `assetchan-open` funds a channel from the `elementsd`
-  wallet: the asset to the channel's 2-of-2, and an L-BTC fee reserve next to
-  it.
+- **Opens channels.** `assetchan-open` funds a channel from the node's wallet:
+  the asset to the channel's 2-of-2, and an L-BTC fee reserve next to it.
+- **Sends assets.** `assetchan-send` pays any address, confidential ones too.
+  The node's L-BTC pays every fee.
 - **Polices incoming offers.** The `openchannel` hook checks the asset and the
-  fee reserve, and makes our side of a channel close to an address of the
-  `elementsd` wallet.
+  fee reserve.
 - **Keeps a payment in its asset.** `assetchan-invoice` ties an invoice to an
   asset. The `htlc_accepted` hook refuses payments that arrive in another
   asset and forwards that would leave in another one. `assetchan-pay` pays
@@ -27,16 +27,16 @@ rest, with an `elementsd` wallet that holds the assets.
 - **Asset gossip.** Asset channels are never announced in BOLT 7 gossip, so
   plugins tell each other about them in a custom message.
 
-After a unilateral close, core sweeps the asset outputs itself and pays the
-fees with L-BTC from CLN's own wallet, so keep some L-BTC there. A core that
-instead hands each sweep to the plugin (the `asset_sweep` notification) gets
-it funded with L-BTC from the `elementsd` wallet, broadcast and fee-bumped
-until it confirms.
+Channels close to an address of the node's wallet. After a unilateral close,
+core sweeps the asset outputs there itself and pays the fees with L-BTC from
+the same wallet, so keep some L-BTC in it.
 
 ## Requirements
 
-- The Core Lightning fork linked above
-- `elementsd` with a wallet, reachable over JSON-RPC
+- The Core Lightning fork linked above, a version whose wallet keeps assets
+  (`listfunds` has `asset_outputs`)
+- `elementsd`, reachable over JSON-RPC. It needs no wallet, and has no keys: the
+  plugin asks it about the chain and to put transactions together
 - Python 3 with `pyln-client`
 
 ## Run
@@ -60,12 +60,11 @@ it reads.
 | `assetchan-max-fee-reserve` | 10000 | Largest L-BTC fee reserve (sat) we accept an asset channel with. |
 | `assetchan-default-fee-reserve` | 2000 | L-BTC fee reserve (sat) `assetchan-open` puts up by default. |
 | `assetchan-gossip-interval` | 300 | Seconds between two rounds of asset gossip. |
-| `assetchan-dual-fund-match` | 0 | Percent of what the opener puts into a dual-funded asset channel that we put in too, from `elementsd` (0: nothing). |
+| `assetchan-dual-fund-match` | 0 | Percent of what the opener puts into a dual-funded asset channel that we put in too (0: nothing). |
 | `assetchan-dual-fund-max` | 0 | Most units we put into one dual-funded asset channel (0: no limit). |
-| `assetchan-max-sweep-fee` | 20000 | Most L-BTC (sat) we pay for one asset sweep, with a core that hands sweeps to the plugin. |
-| `assetchan-close-to` | `elements` | Where our asset goes when a channel closes: a fresh address of the `elementsd` wallet (`elements`), or whatever core picks (`none`). |
 | `assetchan-elements-rpc` | from the `bitcoin-rpc*` settings | `elementsd`'s JSON-RPC as `http://user:password@host:port`. |
-| `assetchan-elements-wallet` | default wallet | The `elementsd` wallet to use. |
+| `assetchan-elements-wallet` | none | The `elementsd` wallet that held the assets before the node's wallet did, to move them from. |
+| `assetchan-migrate-wallet` | off | Move everything in that wallet to the node's, and its history. Only for a wallet that is this node's alone. |
 
 Amounts are in the asset's base units; on the wire one unit is 1000 msat.
 
@@ -73,24 +72,42 @@ Amounts are in the asset's base units; on the wire one unit is 1000 msat.
 
 | Method | What it does |
 |---|---|
-| `assetchan-open` | Opens an asset channel to a connected peer, funded by the `elementsd` wallet; with `dual_fund`, through open_channel2, where the peer may add some of the asset |
+| `assetchan-open` | Opens an asset channel to a connected peer, funded by the node's wallet; with `dual_fund`, through open_channel2, where the peer may add some of the asset |
 | `assetchan-close` | Mutually closes a channel; our asset goes to the close address |
 | `assetchan-list` | Lists our asset channels |
-| `assetchan-funds` | Shows what the `elementsd` wallet holds |
-| `assetchan-listtransactions` | Lists the `elementsd` wallet's transactions, with the net change per asset and the fee |
-| `assetchan-listunspent` | Lists the `elementsd` wallet's unspent outputs, by asset |
-| `assetchan-send` | Sends units of an asset from the `elementsd` wallet to an address |
-| `assetchan-newaddr` | Returns a fresh unconfidential address of the `elementsd` wallet |
+| `assetchan-funds` | Shows what the node's wallet holds, by asset (as `elements`), and its channels |
+| `assetchan-listtransactions` | Lists the transactions that moved an asset of the node's wallet, with the net change per asset. `fee` is 0: `listtransactions` has it |
+| `assetchan-listunspent` | Lists the wallet's asset coins; `listfunds` has the L-BTC ones |
+| `assetchan-send` | Sends units of an asset from the node's wallet to an address |
+| `assetchan-newaddr` | Returns a fresh address of the node's wallet |
+| `assetchan-migrate` | Moves an amount of an asset (or `lbtc`) from `assetchan-elements-wallet` to the node's wallet |
 | `assetchan-invoice` | Creates an invoice that must be paid in a given asset |
 | `assetchan-pay` | Pays an invoice in a given asset, and notes that asset under `assetchan/pay/<payment_hash>` in the datastore |
 | `assetchan-layer` | Returns the askrene layer that keeps a payment in one asset |
 | `assetchan-listchannels` | Lists gossiped channels with the asset each is in |
 | `assetchan-listgossip` | Lists the asset channels known from asset gossip |
-| `assetchan-sweeps` | Lists the asset sweeps the plugin is funding (only with a core that sends `asset_sweep`) |
 
 `assetchan-invoice` notes each invoice's asset under
 `assetchan/invoice/<payment_hash>`; the note stays after payment, so wallets
 can show which asset an invoice and a payment were in.
+
+## Moving out of an elementsd wallet
+
+Earlier versions kept a node's assets, and the L-BTC for their fees, in an
+`elementsd` wallet. The node's own wallet does now. To bring over what is in the
+old one:
+
+- If the wallet is this node's alone, set `assetchan-elements-wallet` to it and
+  `assetchan-migrate-wallet`. The plugin moves everything, and later what channels
+  from before still close to it. It never deletes the wallet.
+- If something else uses the wallet too, leave that flag out and move amounts by
+  hand with `assetchan-migrate`.
+
+The first start of the new Core Lightning upgrades its database. The way back is
+the fork's `lightning-downgrade --to-db-version=290`, with the node stopped; move
+the assets out first, as an older version doesn't see them.
+
+`plugin/assetchan/DESIGN.md`, section 10, has the details.
 
 ## Documentation
 
@@ -104,16 +121,15 @@ Some of these documents still use the paths the code had inside the CLN tree
 
 ## Tests
 
-`plugin/assetchan/tests/test_assetchan.py` and `test_dualfund.py` (dual-funded
-asset channels, which need a core with Liquid dual funding) use Core Lightning's
-`pyln-testing` fixtures on Liquid regtest and needs a build of the CLN fork.
-`plugin/assetchan/run-tests.sh` runs it in Docker; it was written for the
-layout inside a CLN checkout. The developer edition runs the suite with
-`./dev test liquid`.
+The tests in `plugin/assetchan/tests/` use Core Lightning's `pyln-testing`
+fixtures on Liquid regtest and need a build of the CLN fork.
+`plugin/assetchan/run-tests.sh` builds it and runs them in Docker, from a
+checkout of the fork next to this repository (or in `LIGHTNING_DIR`). The
+developer edition runs the suite with `./dev test liquid`.
 
 ## Related repositories
 
-- [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) with the asset-channel core changes
+- [Core Lightning fork](https://github.com/liquid-lightning/lightning) with the asset-channel core changes
 - [swap-plugin](https://github.com/liquid-lightning/swap-plugin) and [pricer-plugin](https://github.com/liquid-lightning/pricer-plugin), for cross-asset payments
 - [evm-plugin](https://github.com/liquid-lightning/evm-plugin) and [utxo-contract](https://github.com/liquid-lightning/utxo-contract), for channels on EVM chains
 - [dashboard](https://github.com/liquid-lightning/dashboard), a web page for the nodes

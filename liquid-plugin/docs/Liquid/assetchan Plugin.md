@@ -5,6 +5,9 @@ aliases: [assetchan, assetchan.py]
 
 # assetchan Plugin
 
+> [!warning] Older than the asset wallet
+> This note is from when an `elementsd` wallet held a node's assets, paid for opens and got the closes. lightningd's own wallet does all that now, with one L-BTC balance for every fee, and `assetchan-close-to` is gone: where it says elementsd's wallet or address, read the node's own. See DESIGN.md §10 (`plugin/assetchan/DESIGN.md`). Line numbers are of that time too.
+
 `contrib/assetchan/assetchan.py` (807 lines) and its helper `contrib/assetchan/elements.py` (82 lines) are the Python plugin half of Liquid asset channels. Core knows a channel's asset and builds and signs its transactions. The plugin turns the feature on (feature bit 233), decides which assets are allowed, funds channels from an elementsd wallet, polices incoming offers, and keeps HTLCs from crossing assets. It must run as an `important-plugin`, and it disables itself otherwise (`assetchan.py:628`).
 
 > [!note]

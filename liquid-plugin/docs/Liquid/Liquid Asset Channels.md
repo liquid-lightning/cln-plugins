@@ -5,6 +5,9 @@ aliases: [Asset Channels, Liquid asset channels, option_channel_asset]
 
 # Liquid Asset Channels
 
+> [!warning] Older than the asset wallet
+> This note is from when an `elementsd` wallet held a node's assets, paid for opens and got the closes. lightningd's own wallet does all that now, with one L-BTC balance for every fee, and `assetchan-close-to` is gone: where it says elementsd's wallet or address, read the node's own. See DESIGN.md §10 (`plugin/assetchan/DESIGN.md`). Line numbers are of that time too.
+
 An asset channel is a Lightning channel whose balance is a Liquid *issued asset* (a stablecoin, a token) instead of L-BTC. On Liquid only L-BTC can pay fees, and Elements has no package relay, so every asset channel carries a second funding output, an L-BTC **fee reserve**, that every commitment and close spends next to the asset. This note covers what the protocol is and why it looks this way: negotiation, the fee reserve and the limits it sets, the split between core and the `assetchan` plugin, gossip, payments and backups. The step-by-step flow is in [[Asset Channel Lifecycle]], and the transaction byte layouts are in [[Asset Transactions]].
 
 > [!info] Sources
