@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Asset channels on Liquid: the plugin half (DESIGN.md section 5).
 
-Core knows a channel's asset and builds and signs its transactions; this
-plugin does the rest, with an elementsd wallet holding the assets:
+Core knows a channel's asset and builds and signs its transactions, and
+its wallet holds our assets next to our L-BTC (listfunds' `asset_outputs` and
+`outputs`: one seed, one set of addresses, and one L-BTC balance that pays
+every fee).  This plugin does the rest.  elementsd is only asked about the
+chain, to put transactions together, and to broadcast: none of its wallets.
 
 - it turns asset channels on: core only takes them when a plugin offers
   their feature bit, and the plugin decides which assets (`assetchan-asset`);
 - `assetchan-open` funds an asset channel from that wallet: the asset to the
   channel's 2-of-2 at output n, an L-BTC fee reserve to it at output n+1;
   with `dual_fund`, through open_channel2, where the peer may put in some of
-  the asset too: its plugin does that (`openchannel2` hook) from its
-  elementsd wallet, by policy (`assetchan-dual-fund-match`);
-- the `openchannel` hook polices incoming offers (allowed assets, fee reserve)
-  and, like `assetchan-open` and `assetchan-close`, makes our side of a
-  channel close to an address of that wallet, so swept assets are spendable;
+  the asset too: its plugin does that (`openchannel2` hook) from its own
+  wallet, by policy (`assetchan-dual-fund-match`);
+- `assetchan-send` sends assets, `assetchan-newaddr`, `-funds`, `-listunspent`
+  and `-listtransactions` show the wallet by asset;
+- the `openchannel` hook polices incoming offers (allowed assets, fee
+  reserve).  Channels close to an address of our wallet, as core has it;
 - `assetchan-invoice` ties an invoice to an asset, and the `htlc_accepted`
   hook refuses payments that arrive in another one, and forwards that would
   leave in another asset (core refuses those too);
@@ -26,15 +30,15 @@ plugin does the rest, with an elementsd wallet holding the assets:
   message (see "asset gossip" below), since BOLT 7 gossip can't carry them.
   Core is not involved: the channels only ever exist in our askrene layers;
 - after a unilateral close, core sweeps our asset outputs to our close
-  address itself, paying the fees with L-BTC from CLN's own wallet (keep
-  some there).  A core that instead hands us each spend of an asset output
-  of ours (`asset_sweep`), signed but paying no fee, gets it funded with
-  L-BTC from elementsd, broadcast and fee-bumped until it confirms
-  (`assetchan-sweeps` lists them);
-- `assetchan-listtransactions` and `assetchan-listunspent` show elementsd's
-  wallet by asset, and `assetchan-pay` notes the asset each payment goes
-  out in (`assetchan/pay/<payment_hash>` in the datastore), as
-  `assetchan-invoice` does for invoices: wallets read both.
+  address itself, paying the fees with L-BTC from the same wallet (keep
+  some there);
+- `assetchan-listtransactions` and `assetchan-listunspent` show the wallet by
+  asset, and `assetchan-pay` notes the asset each payment goes out in
+  (`assetchan/pay/<payment_hash>` in the datastore), as `assetchan-invoice`
+  does for invoices: wallets read both;
+- our assets used to be in an elementsd wallet (`assetchan-elements-wallet`):
+  `assetchan-migrate-wallet` moves everything over, `assetchan-migrate` a
+  chosen amount.
 
 It must run as an important plugin (`important-plugin=`), and refuses to
 start otherwise: without it, a node would take asset-channel offers in any
@@ -43,7 +47,7 @@ asset, and payments in the wrong asset.
 Amounts are in the asset's base units; on the wire a unit is 1000 msat.
 """
 from elements import ElementsError, ElementsRpc, Tx, TxIn, TxOut, base_units, coins, config_value, rpc_url
-from pset import PsetError, add_prev_txs, copy_finals
+from pset import Pset, PsetError, add_blinding, add_prev_txs, witness
 from pyln.client import Millisatoshi, Plugin, RpcError, RpcException
 
 import hashlib
@@ -72,12 +76,18 @@ plugin.node_id = None        # our node id
 plugin.known = {}            # asset gossip: (scid, source) -> record
 plugin.known_lock = threading.Lock()
 plugin.applied = {}          # askrene layer -> {(scid, source): what we told askrene}
-plugin.sweeps = {}           # 'txid:vout' an asset sweep spends -> its state
-plugin.v2_inputs = {}        # channel_id -> elementsd inputs we put into its dual-funded open
+plugin.v2_inputs = {}        # channel_id -> PSET of what we put into its dual-funded open
+plugin.history = {}          # txid -> a transaction of the elementsd wallet we used to have
+plugin.addresses = {}        # scriptPubKey -> its address (assetchan-listtransactions)
+plugin.block_times = {}      # block hash -> its time (the same)
+plugin.new_block = threading.Event()  # wakes migrate()
 
 LBTC = 'lbtc'                           # the "asset" of an ordinary channel
 INVOICE_KEY = ['assetchan', 'invoice']  # datastore: + [payment_hash] -> asset
 PAY_KEY = ['assetchan', 'pay']          # datastore: + [payment_hash] -> asset paid in
+HISTORY_KEY = ['assetchan', 'history']  # datastore: + [txid] -> plugin.history's entry, as JSON
+DUST = 546                              # smallest L-BTC change (sat) worth an output
+RBF_SEQUENCE = 0xfffffffd               # inputs of ours signal RBF
 
 
 def check_asset(asset):
@@ -118,7 +128,7 @@ def rpc_password(cfg):
 
 
 def elements(plugin):
-    """Our elementsd client, built on first use."""
+    """Our elementsd client (no wallet of it), built on first use."""
     if plugin.elements is None:
         url = plugin.get_option('assetchan-elements-rpc')
         if not url:
@@ -132,7 +142,8 @@ def elements(plugin):
                                    " assetchan-elements-rpc=http://user:password@host:port")
             url = rpc_url(user, password, config_value(cfg, 'bitcoin-rpcconnect') or '127.0.0.1',
                           port)
-        plugin.elements = ElementsRpc(url, plugin.get_option('assetchan-elements-wallet'))
+        plugin.elements_url = url
+        plugin.elements = ElementsRpc(url)
     return plugin.elements
 
 
@@ -143,50 +154,11 @@ def lbtc_asset(plugin):
     return plugin.lbtc
 
 
-def new_address(plugin):
-    """A fresh address of elementsd's wallet, unconfidential: channel
-    transactions pay explicit outputs, and core only knows those addresses."""
-    ed = elements(plugin)
-    return ed.call('getaddressinfo', ed.call('getnewaddress'))['unconfidential']
-
-
 def script_address(ed, scriptpubkey):
     """The (unconfidential) address elementsd gives a script, if any: at the
     top level for a witness script, under 'segwit' for a wrappable one."""
     decoded = ed.call('decodescript', scriptpubkey)
     return decoded.get('segwit', decoded).get('address')
-
-
-ZERO_BLINDER = '0' * 64
-
-
-def is_explicit(utxo):
-    """Is this listunspent entry unblinded?  (elementsd prints zero blinders.)"""
-    return (utxo.get('amountblinder', ZERO_BLINDER) == ZERO_BLINDER
-            and utxo.get('assetblinder', ZERO_BLINDER) == ZERO_BLINDER)
-
-
-def explicit_utxo(plugin, asset, amount):
-    """An unblinded UTXO of elementsd's wallet holding at least `amount` units
-    of `asset`, as {'txid', 'vout', 'units'}.  A channel's funding transaction
-    is explicit throughout, and a transaction with blinded inputs can't be:
-    if the wallet has no such UTXO, it pays itself one first."""
-    ed = elements(plugin)
-    for u in ed.call('listunspent', 0):
-        if u['asset'] == asset and is_explicit(u) and base_units(u['amount']) >= amount:
-            return {'txid': u['txid'], 'vout': u['vout'], 'units': base_units(u['amount'])}
-    addr = new_address(plugin)
-    spk = ed.call('getaddressinfo', addr)['scriptPubKey']
-    # sendtoaddress address amount comment comment_to subtractfeefromamount
-    #               replaceable conf_target estimate_mode avoid_reuse assetlabel
-    txid = ed.call('sendtoaddress', addr, coins(amount), '', '', False, False, None, None, None,
-                   asset)
-    tx = ed.call('decoderawtransaction', ed.call('gettransaction', txid)['hex'])
-    for v in tx['vout']:
-        if v['scriptPubKey'].get('hex') == spk and v.get('asset') == asset and 'value' in v:
-            return {'txid': txid, 'vout': v['n'], 'units': base_units(v['value'])}
-    raise RpcException('elementsd paid {} of {} to {} without an explicit output ({})'
-                       .format(amount, asset, addr, txid))
 
 
 def funding_fee(ed, n_inputs, n_outputs):
@@ -200,15 +172,15 @@ def funding_fee(ed, n_inputs, n_outputs):
 
 
 def pays(out, scriptpubkey, asset, units):
-    """Is this decoded output an explicit `units` of `asset` to scriptpubkey?"""
-    return (out['scriptPubKey'].get('hex') == scriptpubkey and out.get('asset') == asset
-            and 'value' in out and base_units(out['value']) == units)
+    """Is this output (decodepsbt's) an explicit units of asset to scriptpubkey?"""
+    return (out['script']['hex'] == scriptpubkey and out.get('asset') == asset
+            and 'amount' in out and base_units(out['amount']) == units
+            and 'blinding_pubkey' not in out)
 
 
-def funding_outnum(tx, scriptpubkey, asset, amount, lbtc, fee_reserve):
-    """Where the decoded funding tx pays `amount` of `asset` to the channel,
-    with `fee_reserve` of L-BTC to it right after."""
-    outs = tx['vout']
+def funding_outnum(outs, scriptpubkey, asset, amount, lbtc, fee_reserve):
+    """Which of a funding PSET's outputs (decodepsbt's) pays `amount` of
+    `asset` to the channel, with `fee_reserve` of L-BTC to it right after."""
     for n in range(len(outs) - 1):
         if (pays(outs[n], scriptpubkey, asset, amount)
                 and pays(outs[n + 1], scriptpubkey, lbtc, fee_reserve)):
@@ -217,18 +189,193 @@ def funding_outnum(tx, scriptpubkey, asset, amount, lbtc, fee_reserve):
                        .format(json.dumps(outs, default=str)))
 
 
+def feerate(ed, blocks_left):
+    """sat/vB for a transaction that must be mined within blocks_left: what
+    elementsd estimates for that target, or the relay floor without an
+    estimate."""
+    info = ed.call('getmempoolinfo')
+    floor = float(max(info['mempoolminfee'], info['minrelaytxfee'])) * 1e5
+    est = ed.call('estimatesmartfee', max(1, min(1008, blocks_left)))
+    return max(floor, float(est['feerate']) * 1e5 if 'feerate' in est else 0)
+
+
+def tx_fee(rate, n_inputs, n_outputs, n_blinded=0):
+    """The fee (sat) at rate sat/vB of a transaction with that many inputs of
+    ours and outputs (the fee output not counted), n_blinded of these
+    confidential: their proofs are most of its size."""
+    return int(rate * (60 + 70 * n_inputs + 80 * n_outputs + 1200 * n_blinded)) + 1
+
+
+# ------------------------------------------------------- lightningd's wallet
+def new_address(plugin):
+    """A fresh address of our wallet, for L-BTC and assets alike.
+    Unconfidential, as all of them: lightningd can't see into blinded outputs."""
+    return plugin.rpc.newaddr('bech32')['bech32']
+
+
+def address_info(plugin, addr):
+    """elementsd's validateaddress of an address, which must be a valid one."""
+    info = elements(plugin).call('validateaddress', addr)
+    if not info.get('isvalid'):
+        raise RpcException('{!r} is not an address on this chain'.format(addr))
+    return info
+
+
+def address_script(plugin, addr):
+    return bytes.fromhex(address_info(plugin, addr)['scriptPubKey'])
+
+
+def wallet_utxos(plugin):
+    """What our wallet can spend: its unspent outputs that nothing reserved,
+    in L-BTC and in assets.  (Unconfirmed ones are our own change.)"""
+    funds = plugin.rpc.listfunds()
+    return [{'txid': o['txid'], 'vout': o['output'], 'address': o.get('address', ''),
+             'asset': o.get('asset') or lbtc_asset(plugin),
+             'units': o['units'] if 'asset' in o else int(o['amount_msat']) // 1000,
+             'height': o.get('blockheight', 0)}
+            for o in funds['outputs'] + funds.get('asset_outputs', [])
+            if not o['reserved'] and o['status'] in ('confirmed', 'unconfirmed')]
+
+
+def total(utxos):
+    return sum(u['units'] for u in utxos)
+
+
+def choose(utxos, units):
+    """Which of utxos to spend for units: the smallest one that does alone,
+    else the largest ones until they do; confirmed ones if they do.  None if
+    all of them don't."""
+    for pool in ([u for u in utxos if u['height']], utxos):
+        enough = [u for u in pool if u['units'] >= units]
+        if enough:
+            return [min(enough, key=lambda u: u['units'])]
+        if total(pool) >= units:
+            picked = []
+            for u in sorted(pool, key=lambda u: -u['units']):
+                picked.append(u)
+                if total(picked) >= units:
+                    return picked
+    return None
+
+
+def fund(plugin, asset, units, lbtc_units, fee_for):
+    """Coins of our wallet for units of asset (none if 0), lbtc_units of
+    L-BTC and the fee, which is fee_for(how many coins, how many outputs of
+    change).  Returns the coins, the change ({asset: units}) and the fee."""
+    lbtc = lbtc_asset(plugin)
+    utxos = wallet_utxos(plugin)
+    spend, change = [], {}
+    if units:
+        held = [u for u in utxos if u['asset'] == asset]
+        spend = choose(held, units)
+        if spend is None:
+            raise RpcException('not enough of asset {} on chain: this needs {} units, {} are free'
+                               ' (coins in channels, or reserved, are not)'
+                               .format(asset, units, total(held)))
+        if total(spend) > units:
+            change[asset] = total(spend) - units
+    held = [u for u in utxos if u['asset'] == lbtc]
+    fee = 0
+    while True:
+        lbtc_spend = choose(held, lbtc_units + fee)
+        if lbtc_spend is None:
+            raise RpcException('not enough L-BTC on chain{}: this needs {} sat, {} are free'
+                               ' (L-BTC in channels, or reserved, is not)'
+                               .format(' for the fee' if not lbtc_units else '',
+                                       lbtc_units + fee, total(held)))
+        need = fee_for(len(spend) + len(lbtc_spend), len(change) + 1)
+        if need <= fee:
+            break
+        fee = need
+    over = total(lbtc_spend) - lbtc_units - fee
+    if over >= DUST:
+        change[lbtc] = over
+    else:
+        fee += over
+    return spend + lbtc_spend, change, fee
+
+
+def outpoints(utxos):
+    return [{'txid': u['txid'], 'vout': u['vout']} for u in utxos]
+
+
+def reserve(plugin, utxos, exclusive=True, blocks=None):
+    """Reserve coins of our wallet: nothing else spends them meanwhile, and
+    signpsbt insists.  Returns the PSET to release() them with."""
+    psbt = elements(plugin).call('createpsbt', outpoints(utxos), [])
+    plugin.rpc.reserveinputs(psbt, exclusive=exclusive, reserve=blocks)
+    return psbt
+
+
+def release(plugin, held):
+    """Give coins we reserve()d back, if nothing spent them (never raises)."""
+    if held:
+        try:
+            plugin.rpc.unreserveinputs(held)
+        except RpcError as e:
+            plugin.log('unreserveinputs: {}'.format(e.error), level='warn')
+
+
+def fund_reserved(plugin, *args):
+    """fund(), with the coins reserved: again if something else in lightningd
+    (a withdrawal, a channel) took one of them first.  Returns the PSET to
+    release() them with, too."""
+    for tries_left in (2, 1, 0):
+        utxos, change, fee = fund(plugin, *args)
+        try:
+            return utxos, change, fee, reserve(plugin, utxos)
+        except RpcError as e:
+            if not tries_left or 'already' not in str(e.error):
+                raise
+
+
+def to_pset(plugin, tx, blinded=None):
+    """tx (an elements.Tx) as a PSET lightningd can sign: every input's coin
+    filled in; blinded as blind() returns it."""
+    ed = elements(plugin)
+    blinded = blinded or {}
+    plain = Tx(tx.version, tx.inputs,
+               [blinded[n][1] if n in blinded else o for n, o in enumerate(tx.outputs)], tx.locktime)
+    psbt = ed.call('utxoupdatepsbt', ed.call('converttopsbt', plain.hex(), True))
+    return add_blinding(psbt, tx, {n: key for n, (key, _) in blinded.items()}) if blinded else psbt
+
+
+def sign_inputs(plugin, tx, ours, blinded=None):
+    """Put lightningd's signatures on the inputs of tx whose numbers are in
+    ours (coins it reserved for us); the others keep theirs."""
+    signed = plugin.rpc.signpsbt(to_pset(plugin, tx, blinded), signonly=ours)['signed_psbt']
+    final = elements(plugin).call('finalizepsbt', signed, False)['psbt']
+    for n in ours:
+        tx.inputs[n].script_sig, tx.inputs[n].witness = witness(final, n)
+
+
+ZERO_BLINDER = '0' * 64
+
+
+def blind(plugin, tx, utxos, keys):
+    """tx with some of its outputs confidential, keys ({number: the key it is
+    for}), and what to_pset() needs to know of these.  utxos are the coins it
+    spends, in order (elementsd's have blinders).  The blinding must add up,
+    which takes one such output more than we care for: the caller adds a
+    balance_output()."""
+    blinded = {n: (key, tx.outputs[n]) for n, key in keys.items()}
+    for n, (key, plain) in blinded.items():
+        tx.outputs[n] = TxOut(plain.asset, plain.value, plain.script, bytes.fromhex(key))
+    return Tx.parse(elements(plugin).call(
+        'rawblindrawtransaction', tx.hex(),
+        [u.get('amountblinder', ZERO_BLINDER) for u in utxos], [coins(u['units']) for u in utxos],
+        [u['asset'] for u in utxos], [u.get('assetblinder', ZERO_BLINDER) for u in utxos],
+        '', False)), blinded
+
+
+def balance_output(plugin):
+    """An output that holds nothing and nobody can spend, to blind()."""
+    return TxOut.explicit(lbtc_asset(plugin), 0, b'\x6a')
+
+
 # ----------------------------------------------------------------- channels
 def our_channels(plugin):
     return plugin.rpc.listpeerchannels()['channels']
-
-
-def find_channel(plugin, id):
-    """The one channel `id` names (channel id, scid, alias, or a peer with a
-    single channel), or None."""
-    found = [c for c in our_channels(plugin)
-             if id in [c['channel_id'], c['peer_id'], c.get('short_channel_id')]
-             + list(c.get('alias', {}).values())]
-    return found[0] if len(found) == 1 else None
 
 
 def channel_summary(c):
@@ -276,17 +423,18 @@ def in_background(request, fn, *args, **kwargs):
 
 
 # ------------------------------------------------------------------ methods
-def cancel_funding(plugin, peer_id, inputs):
-    """Undo a failed open: tell core, and give elementsd its inputs back."""
+def cancel_funding(plugin, peer_id):
+    """Tell core that an open failed."""
     try:
         plugin.rpc.fundchannel_cancel(peer_id)
     except RpcError as e:
         plugin.log('fundchannel_cancel: {}'.format(e), level='warn')
-    if inputs:
-        try:
-            elements(plugin).call('lockunspent', True, inputs)
-        except ElementsError as e:
-            plugin.log(str(e), level='warn')
+
+
+def change_outputs(plugin, change):
+    """fund()'s change, as createpsbt takes outputs, to fresh addresses."""
+    return [{new_address(plugin): coins(units), 'asset': asset}
+            for asset, units in change.items()]
 
 
 # ------------------------------------------------- dual-funded (open_channel2)
@@ -302,63 +450,49 @@ def v2_fee(feerate_perkw, n_inputs, n_outputs, common):
     return max(500, -(-2 * weight * feerate_perkw // 1000))
 
 
-def unlock(plugin, inputs):
-    if inputs:
-        try:
-            elements(plugin).call('lockunspent', True, inputs)
-        except ElementsError as e:
-            plugin.log(str(e), level='warn')
-
-
-def v2_contribution(plugin, asset, units, lbtc_units):
-    """Our inputs (and change) for a dual-funded funding transaction, from
-    elementsd's wallet, explicit: `units` of `asset` (none if 0) and
-    `lbtc_units` of L-BTC (our fee share, and an opener's fee reserve).  No
-    fee output: core puts one (the same on both sides).  Returns the PSET
-    and the inputs, locked in elementsd."""
+def raw_tx(plugin, utxo):
+    """The transaction (hex) that made a coin of our wallet."""
     ed = elements(plugin)
-    lbtc = lbtc_asset(plugin)
-    outputs, inputs = [], []
+    if not utxo['height']:
+        return ed.call('getrawtransaction', utxo['txid'])  # in the mempool
+    return ed.call('getrawtransaction', utxo['txid'], False,
+                   ed.call('getblockhash', utxo['height']))
+
+
+def v2_contribution(plugin, asset, units, lbtc_units, fee_for):
+    """Our inputs (and change) for a dual-funded funding transaction: `units`
+    of `asset`, `lbtc_units` of L-BTC (an opener's fee reserve) and our share
+    of the fee, as fund() takes it.  No fee output: core puts one (the same
+    on both sides).  Returns the PSET and the one to release() our coins with."""
+    ed = elements(plugin)
+    utxos, change, _, held = fund_reserved(plugin, asset, units, lbtc_units, fee_for)
     try:
-        if units:
-            x_in = explicit_utxo(plugin, asset, units)
-            inputs.append({'txid': x_in['txid'], 'vout': x_in['vout']})
-            ed.call('lockunspent', False, inputs[-1:])
-            if x_in['units'] > units:
-                outputs.append({new_address(plugin): coins(x_in['units'] - units),
-                                'asset': asset})
-        l_in = explicit_utxo(plugin, lbtc, lbtc_units)
-        inputs.append({'txid': l_in['txid'], 'vout': l_in['vout']})
-        ed.call('lockunspent', False, inputs[-1:])
-        # Change below 1000 sat isn't worth an output: it goes to the fee.
-        if l_in['units'] - lbtc_units >= 1000:
-            outputs.append({new_address(plugin): coins(l_in['units'] - lbtc_units)})
-        psbt = ed.call('createpsbt', inputs, outputs)
-        psbt = ed.call('walletprocesspsbt', psbt, False)['psbt']
-        psbt = add_prev_txs(psbt, lambda txid: ed.call('gettransaction', txid)['hex'])
+        psbt = ed.call('createpsbt', outpoints(utxos), change_outputs(plugin, change))
+        prev = {u['txid']: raw_tx(plugin, u) for u in utxos}
+        return add_prev_txs(ed.call('utxoupdatepsbt', psbt), prev.get), held
     except Exception:
-        unlock(plugin, inputs)
+        release(plugin, held)
         raise
-    return psbt, inputs
 
 
-def sign_v2(plugin, psbt, inputs):
-    """core's funding PSET with our (elementsd's) inputs signed."""
-    ed = elements(plugin)
-    signed = ed.call('walletprocesspsbt', psbt, True)['psbt']
-    return copy_finals(psbt, signed, {(i['txid'], i['vout']) for i in inputs})
+def sign_v2(plugin, psbt, held):
+    """core's funding PSET with our inputs signed: those we reserved for it
+    (held), not just any coin of ours the peer may have added."""
+    ours = Pset(held).prevouts()
+    return plugin.rpc.signpsbt(psbt, signonly=[n for n, prevout in enumerate(Pset(psbt).prevouts())
+                                               if prevout in ours])['signed_psbt']
 
 
 def open_v2(plugin, id, amount, asset, fee_reserve, close_to):
     """assetchan-open with dual_fund: open_channel2, the peer may add to it
     (private, as every asset channel)."""
-    feerate = plugin.rpc.feerates('perkw')['perkw']['opening']
-    psbt, inputs = v2_contribution(plugin, asset, amount,
-                                   fee_reserve + v2_fee(feerate, 2, 2, True))
+    perkw = plugin.rpc.feerates('perkw')['perkw']['opening']
+    psbt, held = v2_contribution(plugin, asset, amount, fee_reserve,
+                                 lambda n_in, n_out: v2_fee(perkw, n_in, n_out, True))
     cid = None
     try:
         params = {'id': id, 'amount': amount, 'initialpsbt': psbt,
-                  'announce': False, 'funding_feerate': '{}perkw'.format(feerate),
+                  'announce': False, 'funding_feerate': '{}perkw'.format(perkw),
                   'asset': asset, 'fee_reserve': fee_reserve}
         if close_to:
             params['close_to'] = close_to
@@ -367,18 +501,18 @@ def open_v2(plugin, id, amount, asset, fee_reserve, close_to):
         while not res['commitments_secured']:
             res = plugin.rpc.call('openchannel_update', {'channel_id': cid, 'psbt': res['psbt']})
         outnum = res['funding_outnum']
-        signed = sign_v2(plugin, res['psbt'], inputs)
+        signed = sign_v2(plugin, res['psbt'], held)
     except Exception:
         if cid:
             try:
                 plugin.rpc.call('openchannel_abort', {'channel_id': cid})
             except RpcError as e:
                 plugin.log('openchannel_abort: {}'.format(e), level='warn')
-        unlock(plugin, inputs)
+        release(plugin, held)
         raise
     # Once we hand over our signatures, the open is out of our hands: if
     # this fails (say the peer disconnects), dualopend still completes it on
-    # reconnecting, so no abort (and our inputs stay locked until spent).
+    # reconnecting, so no abort (and our inputs stay reserved until spent).
     done = plugin.rpc.call('openchannel_signed', {'channel_id': cid, 'signed_psbt': signed})
     plugin.log('opened dual-funded channel {} to {}: {} units of {} + {} sat fee reserve,'
                ' funding {}:{}'.format(cid, id, amount, asset, fee_reserve, done['txid'], outnum))
@@ -390,9 +524,9 @@ def open_v2(plugin, id, amount, asset, fee_reserve, close_to):
 def assetchan_open(plugin, request, id, amount, asset, fee_reserve=None, announce=False,
                    close_to=None, dual_fund=False):
     """Open a channel to (connected) peer {id} holding {amount} units of
-    {asset}, funded by elementsd's wallet, with {fee_reserve} sat of L-BTC
-    next to it for on-chain fees (default assetchan-default-fee-reserve).
-    Our side closes to {close_to} (default: a fresh address of that wallet).
+    {asset}, funded by our wallet, with {fee_reserve} sat of L-BTC next to it
+    for on-chain fees (default assetchan-default-fee-reserve).  Our side
+    closes to {close_to} (default: an address of our wallet).
     Asset channels are private: gossip can't say which asset a channel is
     in, so {announce} must stay false.  With {dual_fund}, open it with
     open_channel2 (both nodes need experimental-dual-fund), where the peer
@@ -410,12 +544,9 @@ def open_channel(plugin, id, amount, asset, fee_reserve, announce, close_to, dua
     if fee_reserve is None:
         fee_reserve = plugin.get_option('assetchan-default-fee-reserve')
     fee_reserve = int(fee_reserve)
-    if close_to is None and plugin.get_option('assetchan-close-to') == 'elements':
-        close_to = new_address(plugin)
     if dual_fund:
         return open_v2(plugin, id, amount, asset, fee_reserve, close_to)
     ed = elements(plugin)
-    lbtc = lbtc_asset(plugin)
 
     params = {'id': id, 'amount': amount, 'announce': False,
               'asset': asset, 'fee_reserve': fee_reserve}
@@ -423,37 +554,29 @@ def open_channel(plugin, id, amount, asset, fee_reserve, announce, close_to, dua
         params['close_to'] = close_to
     start = plugin.rpc.call('fundchannel_start', params)
     script = start['scriptpubkey']
-    inputs = []
+    held = None
     try:
         addr = script_address(ed, script) or start['funding_address']
-        # The funding transaction, explicit throughout (so nothing is
-        # blinded; funding_outnum checks it below, core does not): the asset to the channel at
-        # output 0, the L-BTC fee reserve to it at output 1, then the change
-        # and the fee.
-        fee = funding_fee(ed, 2, 5)
-        x_in = explicit_utxo(plugin, asset, amount)
-        l_in = explicit_utxo(plugin, lbtc, fee_reserve + fee)
-        inputs = [{'txid': u['txid'], 'vout': u['vout']} for u in (x_in, l_in)]
-        ed.call('lockunspent', False, inputs)
-        outputs = [{addr: coins(amount), 'asset': asset}, {addr: coins(fee_reserve)}]
-        if x_in['units'] > amount:
-            outputs.append({new_address(plugin): coins(x_in['units'] - amount), 'asset': asset})
-        l_change = l_in['units'] - fee_reserve - fee
-        if l_change < 1000:   # not worth an output: into the fee
-            fee, l_change = fee + l_change, 0
-        if l_change:
-            outputs.append({new_address(plugin): coins(l_change)})
-        outputs.append({'fee': coins(fee)})
-        signed = ed.call('walletprocesspsbt', ed.call('createpsbt', inputs, outputs))
-        if not signed.get('complete'):
-            raise ElementsError("elementsd couldn't sign the funding transaction")
-        final = ed.call('finalizepsbt', signed['psbt'])
-        tx = ed.call('decoderawtransaction', final['hex'])
-        outnum = funding_outnum(tx, script, asset, amount, lbtc, fee_reserve)
-        done = plugin.rpc.fundchannel_complete(id, signed['psbt'], withhold=False)
-        txid = ed.call('sendrawtransaction', final['hex'])
+        # The funding transaction, explicit throughout: the asset to the
+        # channel at output 0, the L-BTC fee reserve to it at output 1, then
+        # the change and the fee.
+        utxos, change, fee, held = fund_reserved(
+            plugin, asset, amount, fee_reserve,
+            lambda n_in, n_out: funding_fee(ed, n_in, n_out + 3))
+        psbt = ed.call('createpsbt', outpoints(utxos),
+                       [{addr: coins(amount), 'asset': asset}, {addr: coins(fee_reserve)}]
+                       + change_outputs(plugin, change) + [{'fee': coins(fee)}])
+        psbt = ed.call('utxoupdatepsbt', psbt)
+        # Core leaves it to us to check what it pays the channel.
+        outnum = funding_outnum(ed.call('decodepsbt', psbt)['outputs'], script, asset, amount,
+                                lbtc_asset(plugin), fee_reserve)
+        done = plugin.rpc.fundchannel_complete(id, psbt, withhold=False)
+        # We sign it only now that the peer has signed our way out of it.
+        signed = plugin.rpc.signpsbt(psbt)['signed_psbt']
+        txid = plugin.rpc.sendpsbt(signed)['txid']
     except Exception:
-        cancel_funding(plugin, id, inputs)
+        cancel_funding(plugin, id)
+        release(plugin, held)
         raise
     plugin.log('opened channel {} to {}: {} units of {} + {} sat fee reserve, funding {}:{}'
                .format(done['channel_id'], id, amount, asset, fee_reserve, txid, outnum))
@@ -465,11 +588,7 @@ def open_channel(plugin, id, amount, asset, fee_reserve, announce, close_to, dua
 def assetchan_close(plugin, id, destination=None):
     """Mutually close channel {id} (a channel id, short channel id or peer
     id).  Our asset goes to {destination}: by default the close_to address
-    set at open, else a fresh address of elementsd's wallet."""
-    if destination is None and plugin.get_option('assetchan-close-to') == 'elements':
-        c = find_channel(plugin, id)
-        if c is not None and 'asset' in c and 'close_to' not in c:
-            destination = new_address(plugin)
+    set at open, else an address of our wallet."""
     return plugin.rpc.close(id, destination=destination)
 
 
@@ -482,66 +601,190 @@ def assetchan_list(plugin, asset=None):
 
 @plugin.method('assetchan-funds')
 def assetchan_funds(plugin, channels=True):
-    """What elementsd's wallet holds (by asset id, or label) and, unless
-    {channels} is false, what our channels hold, in base units."""
-    balances = elements(plugin).call('getbalances')['mine']['trusted']
-    res = {'elements': {name: base_units(amount) for name, amount in balances.items()}}
+    """What our wallet can spend (`elements`: by asset id, L-BTC as
+    `bitcoin`) and, unless {channels} is false, what our channels hold, in
+    base units."""
+    held = {'bitcoin': 0}
+    for u in wallet_utxos(plugin):
+        name = 'bitcoin' if u['asset'] == lbtc_asset(plugin) else u['asset']
+        held[name] = held.get(name, 0) + u['units']
+    res = {'elements': held}
     if channels:
         res['channels'] = [channel_summary(c) for c in our_channels(plugin)]
     return res
 
 
+def cached_address(plugin, script):
+    """The address of a scriptPubKey (hex), '' if it has none."""
+    if script not in plugin.addresses:
+        plugin.addresses[script] = script_address(elements(plugin), script) or ''
+    return plugin.addresses[script]
+
+
+def tx_time(plugin, txid, height):
+    """When a transaction was mined, or got into the mempool."""
+    ed = elements(plugin)
+    if not height:
+        try:
+            return ed.call('getmempoolentry', txid)['time']
+        except ElementsError:
+            return int(time.time())
+    blockhash = ed.call('getblockhash', height)
+    if blockhash not in plugin.block_times:
+        plugin.block_times[blockhash] = ed.call('getblockheader', blockhash)['time']
+    return plugin.block_times[blockhash]
+
+
+def payees(plugin, rawtx, ours, spent):
+    """Who a transaction of ours paid assets to: its outputs in the assets it
+    spent ({asset: units left after what came back to us}) that aren't ours."""
+    outs = []
+    left = dict(spent)
+    hidden = []
+    for n, o in enumerate(Tx.parse(rawtx).outputs):
+        if n in ours or not o.script or o.script[0] == 0x6a:
+            continue
+        if o.asset[0] != 1 or o.value[0] != 1:
+            hidden.append(o)
+            continue
+        asset, units = o.asset[1:][::-1].hex(), int.from_bytes(o.value[1:], 'big')
+        if asset in left:
+            left[asset] -= units
+            outs.append({'asset': asset, 'amount': -units,
+                         'address': cached_address(plugin, o.script.hex())})
+    # A confidential output (we make at most one) got what's missing.
+    for o in hidden[:1]:
+        outs += [{'asset': asset, 'amount': -units, 'address': cached_address(plugin, o.script.hex())}
+                 for asset, units in left.items() if units > 0]
+    return outs
+
+
+def wallet_history(plugin):
+    """Our wallet's transactions that moved an issued asset, by txid, as
+    assetchan-listtransactions shows them."""
+    coins_ = {(o['txid'], o['output']): o
+              for o in plugin.rpc.listfunds(spent=True).get('asset_outputs', [])}
+    txs = {}
+    for t in plugin.rpc.listtransactions()['transactions'] if coins_ else []:
+        txid, height = t['hash'], t['blockheight']
+        spent = [coins_[k] for k in ((i['txid'], i['index']) for i in t['inputs']) if k in coins_]
+        got = [coins_[k] for k in ((txid, o['index']) for o in t['outputs']) if k in coins_]
+        if not spent and not got:
+            continue
+        if not height and any(o['status'] == 'spent' for o in spent):
+            continue  # another transaction spent them: this one never will
+        net = {}
+        for sign, side in ((-1, spent), (1, got)):
+            for o in side:
+                net[o['asset']] = net.get(o['asset'], 0) + sign * o['units']
+        sent = {o['asset']: -net[o['asset']] for o in spent}
+        outputs = payees(plugin, t['rawtx'], {o['output'] for o in got}, sent) if spent else []
+        for o in got:
+            if o['asset'] not in sent:
+                outputs.append({'asset': o['asset'], 'amount': o['units'],
+                                'address': o.get('address', '')})
+            elif not sent[o['asset']]:     # to ourselves: both ways
+                outputs += [{'asset': o['asset'], 'amount': sign * o['units'],
+                             'address': o.get('address', '')} for sign in (-1, 1)]
+        txs[txid] = {'blockheight': height, 'time': tx_time(plugin, txid, height), 'fee': 0,
+                     'amounts': [{'asset': a, 'amount': v} for a, v in net.items() if v],
+                     'outputs': outputs}
+    return txs
+
+
+def add_history(tx, old):
+    """tx as our wallet and the elementsd wallet we used to have saw it: what
+    left one for the other cancels out."""
+    net = {}
+    for a in tx['amounts'] + old['amounts']:
+        net[a['asset']] = net.get(a['asset'], 0) + a['amount']
+    return {'blockheight': max(tx['blockheight'], old['blockheight']), 'time': tx['time'],
+            'fee': tx['fee'] + old['fee'],
+            'amounts': [{'asset': a, 'amount': v} for a, v in net.items() if v],
+            'outputs': old['outputs'] + tx['outputs']}
+
+
 @plugin.method('assetchan-listtransactions')
 def assetchan_listtransactions(plugin, count=500):
-    """elementsd wallet's last {count} transactions. Per tx: its net change
-    per asset ('lbtc' for L-BTC) in signed base units, the fee NOT
-    included; the L-BTC fee this wallet paid (0 when it didn't fund the
-    tx); each wallet entry (asset, signed amount, address - ours for a
-    receive, the destination for a send); blockheight (0 = unconfirmed)
-    and time."""
-    lbtc = lbtc_asset(plugin)
-    txs = {}
-    for e in elements(plugin).call('listtransactions', '*', int(count), 0, False):
-        if e.get('confirmations', 0) < 0:   # conflicted or abandoned
-            continue
-        t = txs.setdefault(e['txid'], {'blockheight': e.get('blockheight', 0) if e.get('confirmations', 0) > 0 else 0,
-                                       'time': e.get('time', 0), 'amounts': {}, 'outputs': [], 'fee': 0})
-        asset = 'lbtc' if e.get('asset') == lbtc or e.get('assetlabel') == 'bitcoin' else e.get('asset', '')
-        amount = base_units(e['amount'])
-        t['amounts'][asset] = t['amounts'].get(asset, 0) + amount
-        t['outputs'].append({'asset': asset, 'amount': amount, 'address': e.get('address', '')})
-        if 'fee' in e:   # repeated on every send entry of the tx: count once
-            t['fee'] = max(t['fee'], abs(base_units(e['fee'])))
-    return {'transactions': [{'txid': txid, 'blockheight': t['blockheight'], 'time': t['time'], 'fee': t['fee'],
-                              'amounts': [{'asset': a, 'amount': v} for a, v in t['amounts'].items() if v],
-                              'outputs': t['outputs']}
-                             for txid, t in txs.items()]}
+    """Our wallet's last {count} transactions that moved an issued asset. Per
+    tx: its net change per asset in signed base units; each payment in it
+    (asset, signed amount, address - ours for a receive, the destination for a
+    send); blockheight (0 = unconfirmed) and time.  Its L-BTC is lightningd's
+    listtransactions' to tell, the fee too: `fee` is 0.  Transactions of the
+    elementsd wallet we used to have are there as well, with their L-BTC
+    ('lbtc') and the fee it paid (not included in the net change)."""
+    txs = wallet_history(plugin)
+    for txid, old in plugin.history.items():
+        txs[txid] = add_history(txs[txid], old) if txid in txs else old
+    # Oldest first, unconfirmed ones last.
+    order = sorted(txs, key=lambda txid: (txs[txid]['blockheight'] or float('inf'), txs[txid]['time']))
+    return {'transactions': [{'txid': txid, 'blockheight': t['blockheight'], 'time': t['time'],
+                              'fee': t['fee'], 'amounts': t['amounts'], 'outputs': t['outputs']}
+                             for txid, t in ((txid, txs[txid]) for txid in order[-int(count):])]}
 
 
 @plugin.method('assetchan-listunspent')
 def assetchan_listunspent(plugin):
-    """elementsd wallet's unspent outputs, unconfirmed ones included: each
-    with its asset ('lbtc' for L-BTC, else the asset id), amount in base
+    """Our wallet's coins in issued assets (listfunds' `outputs` are the
+    L-BTC ones), reserved ones left out: each with its asset, amount in base
     units and confirmations (0 = still in the mempool)."""
-    lbtc = lbtc_asset(plugin)
-    return {'utxos': [{'txid': u['txid'],
-                       'vout': u['vout'],
-                       'asset': 'lbtc' if u['asset'] == lbtc or u.get('assetlabel') == 'bitcoin' else u['asset'],
-                       'amount': base_units(u['amount']),
-                       'address': u.get('address', ''),
-                       'confirmations': u.get('confirmations', 0)}
-                      for u in elements(plugin).call('listunspent', 0)]}
+    tip = elements(plugin).call('getblockcount')
+    return {'utxos': [{'txid': u['txid'], 'vout': u['vout'], 'asset': u['asset'],
+                       'amount': u['units'], 'address': u['address'],
+                       'confirmations': max(1, tip - u['height'] + 1) if u['height'] else 0}
+                      for u in wallet_utxos(plugin) if u['asset'] != lbtc_asset(plugin)]}
+
+
+def asset_named(plugin, name):
+    """The asset id for an asset id, 'lbtc' or a label of elementsd's (such as
+    "bitcoin")."""
+    if name == LBTC:
+        return lbtc_asset(plugin)
+    asset = elements(plugin).call('dumpassetlabels').get(name, name)
+    check_asset(asset)
+    return asset
 
 
 @plugin.method('assetchan-send')
 def assetchan_send(plugin, addr, asset, amount):
-    """Send {amount} units of {asset} (an asset id, or an elementsd label
-    such as "bitcoin") from elementsd's wallet to {addr}."""
-    # sendtoaddress address amount comment comment_to subtractfeefromamount
-    #               replaceable conf_target estimate_mode avoid_reuse assetlabel
-    txid = elements(plugin).call('sendtoaddress', addr, coins(amount), '', '',
-                                 False, False, None, None, None, asset)
-    return {'txid': txid}
+    """Send {amount} units of {asset} (an asset id, or a label of elementsd's
+    such as "bitcoin") from our wallet to {addr}, which may be a confidential
+    address.  The fee is L-BTC of the same wallet."""
+    asset, amount = asset_named(plugin, asset), int(amount)
+    if amount <= 0:
+        raise RpcException('nothing to send: {} units'.format(amount))
+    try:
+        if asset == lbtc_asset(plugin):
+            return {'txid': plugin.rpc.withdraw(addr, amount)['txid']}
+        return {'txid': send_asset(plugin, addr, asset, amount)}
+    except RpcError as e:
+        # (without the command's whole input, as RpcError has it)
+        raise RpcException(e.error.get('message', str(e.error)))
+
+
+def send_asset(plugin, addr, asset, amount):
+    dest = address_info(plugin, addr)
+    key = dest.get('confidential_key')
+    rate = feerate(elements(plugin), 6)
+    # To a confidential address, one output to blind and one to balance it.
+    utxos, change, fee, held = fund_reserved(
+        plugin, asset, amount, 0,
+        lambda n_in, n_out: tx_fee(rate, n_in, n_out + (2 if key else 1), 2 if key else 0))
+    try:
+        outputs = [TxOut.explicit(asset, amount, bytes.fromhex(dest['scriptPubKey']))]
+        if key:
+            outputs.append(balance_output(plugin))
+        outputs += [TxOut.explicit(a, units, address_script(plugin, new_address(plugin)))
+                    for a, units in change.items()]
+        outputs.append(TxOut.explicit(lbtc_asset(plugin), fee, b''))
+        tx, blinded = Tx(2, [TxIn(u['txid'], u['vout'], RBF_SEQUENCE) for u in utxos], outputs, 0), None
+        if key:
+            tx, blinded = blind(plugin, tx, utxos, {0: key, 1: key})
+        signed = plugin.rpc.signpsbt(to_pset(plugin, tx, blinded))['signed_psbt']
+        return plugin.rpc.sendpsbt(signed)['txid']
+    except Exception:
+        release(plugin, held)
+        raise
 
 
 @plugin.method('assetchan-listchannels')
@@ -563,7 +806,7 @@ def assetchan_listchannels(plugin, asset=None):
 
 @plugin.method('assetchan-newaddr')
 def assetchan_newaddr(plugin):
-    """A fresh unconfidential address of elementsd's wallet."""
+    """A fresh (unconfidential) address of our wallet, for any asset."""
     return {'address': new_address(plugin)}
 
 
@@ -1068,19 +1311,16 @@ def offer_error(plugin, offer):
 
 
 def accept_offer(plugin, offer):
-    """The hook result taking an asset-channel offer: closing to elementsd."""
-    res = {'result': 'continue'}
-    if plugin.get_option('assetchan-close-to') == 'elements':
-        res['close_to'] = new_address(plugin)
+    """The hook result taking an asset-channel offer."""
     plugin.log('accepting a channel from {} in asset {} ({} sat fee reserve)'
                .format(offer['id'], offer['asset'], int(offer.get('fee_reserve_msat', 0)) // 1000))
-    return res
+    return {'result': 'continue'}
 
 
 @plugin.hook('openchannel')
 def on_openchannel(plugin, openchannel, **kwargs):
-    """Take asset-channel offers in an allowed asset with a sane fee reserve,
-    closing to elementsd's wallet; leave ordinary offers alone."""
+    """Take asset-channel offers in an allowed asset with a sane fee reserve;
+    leave ordinary offers alone."""
     if openchannel.get('asset') is None:
         return {'result': 'continue'}
     err = offer_error(plugin, openchannel)
@@ -1100,8 +1340,8 @@ def dual_fund_units(plugin, their_units):
 @plugin.hook('openchannel2')
 def on_openchannel2(plugin, openchannel2, **kwargs):
     """As openchannel, for open_channel2; and put some of the asset in from
-    elementsd's wallet too, by policy (assetchan-dual-fund-match).  Ordinary
-    offers are funder's business."""
+    our wallet too, by policy (assetchan-dual-fund-match).  Ordinary offers
+    are funder's business."""
     if openchannel2.get('asset') is None:
         return {'result': 'continue'}
     err = offer_error(plugin, openchannel2)
@@ -1112,14 +1352,15 @@ def on_openchannel2(plugin, openchannel2, **kwargs):
     units = dual_fund_units(plugin, int(openchannel2['their_funding_msat']) // 1000)
     if not units:
         return res
-    fee = v2_fee(int(openchannel2['funding_feerate_per_kw']), 2, 2, False)
+    perkw = int(openchannel2['funding_feerate_per_kw'])
     try:
-        psbt, inputs = v2_contribution(plugin, asset, units, fee)
-    except (ElementsError, RpcException, PsetError) as e:
+        psbt, held = v2_contribution(plugin, asset, units, 0,
+                                     lambda n_in, n_out: v2_fee(perkw, n_in, n_out, False))
+    except (RpcError, RpcException, PsetError) as e:
         plugin.log("can't put {} of {} into {}'s channel: {}"
                    .format(units, asset, openchannel2['id'], e), level='warn')
         return res
-    plugin.v2_inputs[openchannel2['channel_id']] = inputs
+    plugin.v2_inputs[openchannel2['channel_id']] = held
     plugin.log('putting {} units of {} into the channel from {}'
                .format(units, asset, openchannel2['id']))
     res.update({'psbt': psbt, 'our_funding_msat': units * 1000})
@@ -1130,16 +1371,16 @@ def on_openchannel2(plugin, openchannel2, **kwargs):
 def on_openchannel2_sign(plugin, openchannel2_sign, **kwargs):
     """Sign the inputs we put into a dual-funded asset channel."""
     psbt = openchannel2_sign['psbt']
-    inputs = plugin.v2_inputs.pop(openchannel2_sign['channel_id'], None)
-    if not inputs:
+    held = plugin.v2_inputs.pop(openchannel2_sign['channel_id'], None)
+    if not held:
         return {'result': 'continue', 'psbt': psbt}
-    return {'result': 'continue', 'psbt': sign_v2(plugin, psbt, inputs)}
+    return {'result': 'continue', 'psbt': sign_v2(plugin, psbt, held)}
 
 
 @plugin.subscribe('channel_open_failed')
 def on_channel_open_failed(plugin, channel_open_failed, **kwargs):
     """A dual-funded open we put inputs into failed: give them back."""
-    unlock(plugin, plugin.v2_inputs.pop(channel_open_failed.get('channel_id'), None))
+    release(plugin, plugin.v2_inputs.pop(channel_open_failed.get('channel_id'), None))
 
 
 def forward_channel(channels, cid, asset, amount_msat):
@@ -1207,169 +1448,199 @@ def on_htlc_accepted(plugin, htlc, onion, forward_to=None, **kwargs):
     return {'result': 'fail', 'failure_message': '10070000'}
 
 
-# ------------------------------------------------------------- asset sweeps
-# Core signs each spend of an asset output of ours SIGHASH_SINGLE|ANYONECANPAY
-# (the asset input and its asset output, all of it to our close address)
-# and pays no fee: an asset can't.  We add an L-BTC input of elementsd's
-# wallet, change back to it and the fee output, have elementsd sign its
-# input, and put core's witness back on input 0.  Every block we rebroadcast
-# it, at a higher fee when the deadline gets close, until the asset output
-# is spent on chain (by us, or by the peer where it may).
-
-SWEEP_SEQUENCE = 0xfffffffd   # our L-BTC input signals RBF
-SWEEP_DUST = 546              # smallest L-BTC change worth an output
-
-
-def sweep_feerate(ed, blocks_left):
-    """sat/vB for a sweep that must be mined within blocks_left: what
-    elementsd estimates for that target (or the relay floor without an
-    estimate), doubled for each block inside the last three."""
-    info = ed.call('getmempoolinfo')
-    floor = float(max(info['mempoolminfee'], info['minrelaytxfee'])) * 1e5
-    est = ed.call('estimatesmartfee', max(1, min(1008, blocks_left)))
-    rate = max(floor, float(est['feerate']) * 1e5 if 'feerate' in est else 0)
-    if blocks_left < 3:
-        rate *= 2 ** (3 - max(blocks_left, 0))
-    return rate
-
-
-def lock_coin(ed, coin, lock):
-    """Lock (or unlock) a coin of elementsd's wallet; False if we can't
-    (someone else locked it first, or it's spent already)."""
-    try:
-        ed.call('lockunspent', not lock, [{'txid': coin['txid'], 'vout': coin['vout']}])
-        return True
-    except ElementsError:
-        return False
-
-
-def sweep_coin(plugin, ed, sweep, units):
-    """An unblinded, confirmed L-BTC UTXO of elementsd's wallet worth at
-    least units, kept locked for this sweep (and its fee bumps)."""
-    coin = sweep.get('coin')
-    if coin and coin['units'] >= units:
-        return coin
-    utxos = [u for u in ed.call('listunspent', 1, 9999999, [], False,
-                                {'asset': lbtc_asset(plugin)})
-             if is_explicit(u) and base_units(u['amount']) >= units]
-    if not utxos:
-        return None
-    u = min(utxos, key=lambda u: base_units(u['amount']))
-    new = {'txid': u['txid'], 'vout': u['vout'], 'units': base_units(u['amount'])}
-    if not lock_coin(ed, new, True):
-        return None  # another sweep took it meanwhile: next block
-    if coin:
-        lock_coin(ed, coin, False)
-    sweep['coin'] = new
-    return new
-
-
-def sweep_tx(plugin, ed, sweep, coin, fee):
-    """Core's sweep plus our L-BTC input, change and fee, signed."""
-    core = Tx.parse(sweep['tx'])
-    tx = Tx.parse(sweep['tx'])
-    tx.inputs.append(TxIn(coin['txid'], coin['vout'], SWEEP_SEQUENCE))
-    lbtc = lbtc_asset(plugin)
-    change = coin['units'] - fee
-    tx.outputs = tx.outputs[:1]
-    if change >= SWEEP_DUST:
-        tx.outputs.append(TxOut.explicit(lbtc, change, bytes.fromhex(sweep['change_script'])))
-    else:
-        fee = coin['units']
-    tx.outputs.append(TxOut.explicit(lbtc, fee, b''))
-    signed = Tx.parse(ed.call('signrawtransactionwithwallet', tx.hex())['hex'])
-    if not signed.inputs[1].witness:
-        raise ElementsError('elementsd did not sign our L-BTC input')
-    signed.inputs[0].witness = core.inputs[0].witness
-    return signed, fee
-
-
-def sweep_done(ed, sweep):
-    """Is the asset output it spends spent on chain (by anyone)?"""
-    return ed.call('gettxout', sweep['txid'], sweep['vout'], False) is None
-
-
-def try_sweep(plugin, key):
-    """(Re)broadcast a sweep, at the fee its deadline calls for."""
-    sweep = plugin.sweeps[key]
-    ed = elements(plugin)
-    if sweep_done(ed, sweep):
-        if sweep.get('coin'):
-            lock_coin(ed, sweep['coin'], False)  # if our sweep didn't spend it
-        plugin.log('asset sweep of {} done'.format(key))
-        del plugin.sweeps[key]
-        return
-    height = ed.call('getblockcount')
-    if height + 1 < sweep['minblock']:
-        return
-    rate = sweep_feerate(ed, sweep['deadline'] - height)
-    cap = plugin.get_option('assetchan-max-sweep-fee')
-    # Size it with a guessed fee, then pay for that size.
-    fee = sweep.get('fee', 0)
-    vsize = sweep.get('vsize', 300)
-    want = min(cap, max(int(rate * vsize) + 1, fee))
-    if sweep.get('hex') is None or want > fee:
-        if fee:
-            # A replacement must pay for its own relay on top.
-            want = min(cap, max(want, fee + vsize))
-        coin = sweep_coin(plugin, ed, sweep, want + SWEEP_DUST)
-        if coin is None:
-            plugin.log('asset sweep of {}: no L-BTC UTXO of {} sat in elementsd:'
-                       ' retrying next block'.format(key, want + SWEEP_DUST), level='warn')
-            return
-        tx, paid = sweep_tx(plugin, ed, sweep, coin, want)
-        vsize = tx.vsize()
-        want = min(cap, max(want, int(rate * vsize) + 1))
-        if want > paid:
-            tx, paid = sweep_tx(plugin, ed, sweep, coin, want)
-        sweep.update(hex=tx.hex(), fee=paid, vsize=tx.vsize())
-    try:
-        txid = ed.call('sendrawtransaction', sweep['hex'])
-        if txid != sweep.get('broadcast'):
-            plugin.log('asset sweep of {}: {} paying {} sat'.format(key, txid, sweep['fee']))
-        sweep['broadcast'] = txid
-    except ElementsError as e:
-        if 'already' not in str(e) and 'txn-mempool-conflict' not in str(e):
-            plugin.log('asset sweep of {}: {}'.format(key, e), level='warn')
-
-
-@plugin.subscribe('asset_sweep')
-def on_asset_sweep(plugin, **kwargs):
-    """Core has a spend of an asset output of ours for us to fund."""
-    s = kwargs.get('asset_sweep', kwargs)
-    spent = Tx.parse(s['tx']).inputs[0]
-    key = '{}:{}'.format(spent.txid, spent.vout)
-    old = plugin.sweeps.get(key, {})
-    if old.get('tx') == s['tx']:
-        return  # onchaind asked again (restart, reorg): nothing new
-    plugin.sweeps[key] = {'tx': s['tx'], 'txid': spent.txid, 'vout': spent.vout,
-                          'minblock': s['minblock'], 'deadline': s['deadline'],
-                          'channel_id': s['channel_id'], 'asset': s['asset'],
-                          'coin': old.get('coin'),
-                          'change_script': elements(plugin).call(
-                              'getaddressinfo', new_address(plugin))['scriptPubKey']}
-    try:
-        try_sweep(plugin, key)
-    except (ElementsError, ValueError) as e:
-        plugin.log('asset sweep of {}: {} (retrying next block)'.format(key, e), level='warn')
-
-
 @plugin.subscribe('block_added')
 def on_block_added(plugin, **kwargs):
-    for key in list(plugin.sweeps):
+    plugin.new_block.set()
+
+
+# --------------------------------------------- the elementsd wallet we had
+# Our assets used to be in an elementsd wallet, assetchan-elements-wallet.
+# With assetchan-migrate-wallet, a thread of its own moves what's in it to
+# our wallet, and its history to the datastore.  Channels opened back then
+# still close to it, so it looks again every block, until the wallet is empty
+# and no channel needs it: then it unloads it (never deletes it).  It checks
+# again after each restart, for what late payers sent there.
+
+WALLET_NOT_FOUND = -18   # elementsd's error code
+MOVE_INPUTS = 200        # coins moved at once: a transaction can't take any number
+
+
+def old_wallet(plugin):
+    """An elementsd client for the wallet we had, loaded; None if there is none."""
+    name = plugin.get_option('assetchan-elements-wallet')
+    if not name:
+        return None
+    ed = elements(plugin)
+    if name not in ed.call('listwallets'):
         try:
-            try_sweep(plugin, key)
-        except (ElementsError, ValueError) as e:
-            plugin.log('asset sweep of {}: {}'.format(key, e), level='warn')
+            ed.call('loadwallet', name)
+        except ElementsError as e:
+            if e.elements_code == WALLET_NOT_FOUND:
+                return None
+            raise
+        plugin.log("loaded elementsd wallet '{}', which used to hold our assets".format(name))
+    return ElementsRpc(plugin.elements_url, name)
 
 
-@plugin.method('assetchan-sweeps')
-def assetchan_sweeps(plugin):
-    """The asset sweeps we are funding and broadcasting."""
-    return {'sweeps': [{'outpoint': k, 'channel_id': s['channel_id'], 'asset': s['asset'],
-                        'minblock': s['minblock'], 'deadline': s['deadline'],
-                        'txid': s.get('broadcast'), 'fee': s.get('fee')}
-                       for k, s in plugin.sweeps.items()]}
+def old_transactions(plugin, old):
+    """The elementsd wallet's transactions by txid, as
+    assetchan-listtransactions shows them."""
+    lbtc = lbtc_asset(plugin)
+    txs = {}
+    for e in old.call('listtransactions', '*', 100000, 0, False):
+        if e.get('confirmations', 0) < 0:   # conflicted or abandoned
+            continue
+        t = txs.setdefault(e['txid'], {
+            'blockheight': e.get('blockheight', 0) if e.get('confirmations', 0) > 0 else 0,
+            'time': e.get('time', 0), 'amounts': {}, 'outputs': [], 'fee': 0})
+        asset = LBTC if e.get('asset') == lbtc or e.get('assetlabel') == 'bitcoin' else e.get('asset', '')
+        amount = base_units(e['amount'])
+        t['amounts'][asset] = t['amounts'].get(asset, 0) + amount
+        t['outputs'].append({'asset': asset, 'amount': amount, 'address': e.get('address', '')})
+        if 'fee' in e:   # repeated on every send entry of the tx: count once
+            t['fee'] = max(t['fee'], abs(base_units(e['fee'])))
+    for t in txs.values():
+        t['amounts'] = [{'asset': a, 'amount': v} for a, v in t['amounts'].items() if v]
+    return txs
+
+
+def note_history(plugin, txid, tx):
+    if plugin.history.get(txid) != tx:
+        plugin.rpc.datastore(key=HISTORY_KEY + [txid], string=json.dumps(tx), mode='create-or-replace')
+        plugin.history[txid] = tx
+
+
+def load_history(plugin):
+    """What note_history() noted."""
+    plugin.history = {e['key'][-1]: json.loads(e['string'])
+                      for e in plugin.rpc.listdatastore(key=HISTORY_KEY)['datastore']
+                      if len(e['key']) == len(HISTORY_KEY) + 1 and 'string' in e}
+
+
+def move_coins(plugin, old, utxos):
+    """Move these coins (listunspent's) of the elementsd wallet old to our
+    wallet, in one transaction.  The fee is L-BTC of theirs if they have
+    enough, else ours.  Returns its txid, None if they aren't worth it."""
+    ed = elements(plugin)
+    lbtc = lbtc_asset(plugin)
+    utxos = [dict(u, units=base_units(u['amount'])) for u in utxos]
+    moved = {}
+    for u in utxos:
+        moved[u['asset']] = moved.get(u['asset'], 0) + u['units']
+    # Our wallet needs unblinded outputs, but blinded coins only balance
+    # against a blinded output.
+    key = None
+    if any(u.get(b, ZERO_BLINDER) != ZERO_BLINDER
+           for u in utxos for b in ('amountblinder', 'assetblinder')):
+        key = old.call('getaddressinfo', old.call('getnewaddress'))['confidential_key']
+    rate = feerate(ed, 6)
+
+    def fee_for(n_in, n_out):
+        return tx_fee(rate, len(utxos) + n_in, len(moved) + n_out + 1, 1 if key else 0)
+
+    theirs, ours, held = moved.pop(lbtc, 0), [], None
+    fee = fee_for(0, 0)
+    if theirs < fee:
+        if not moved:
+            return None
+        ours, change, fee, held = fund_reserved(plugin, None, 0, 0, fee_for)
+        change = theirs + change.get(lbtc, 0)
+    else:
+        change = theirs - fee
+    if change < DUST:
+        if not moved:
+            return None
+        fee, change = fee + change, 0
+    try:
+        outputs = [balance_output(plugin)] if key else []
+        outputs += [TxOut.explicit(a, units, address_script(plugin, new_address(plugin)))
+                    for a, units in list(moved.items()) + ([(lbtc, change)] if change else [])]
+        outputs.append(TxOut.explicit(lbtc, fee, b''))
+        spend = utxos + ours
+        tx, blinded = Tx(2, [TxIn(u['txid'], u['vout'], RBF_SEQUENCE) for u in spend], outputs, 0), None
+        if key:
+            tx, blinded = blind(plugin, tx, spend, {0: key})
+            if tx.outputs[0].value[0] == 1:
+                # Not blinded: the coins are all that one transaction blinded
+                # (the change of a send, say), so they balance without it.
+                tx.outputs[0], blinded = blinded[0][1], None
+        tx = Tx.parse(old.call('signrawtransactionwithwallet', tx.hex())['hex'])
+        if ours:
+            sign_inputs(plugin, tx, list(range(len(utxos), len(spend))), blinded)
+        txid = ed.call('sendrawtransaction', tx.hex())
+    except Exception:
+        release(plugin, held)
+        raise
+    # As the elementsd wallet has it, but for the fee: if it's ours,
+    # lightningd's listtransactions has it.
+    gone = {**moved, **({LBTC: theirs - (0 if ours else fee)} if theirs else {})}
+    note_history(plugin, txid, {
+        'blockheight': 0, 'time': int(time.time()), 'fee': 0 if ours else fee, 'moved': True,
+        'amounts': [{'asset': a, 'amount': -units} for a, units in gone.items()],
+        'outputs': [{'asset': a, 'amount': -units, 'address': ''} for a, units in gone.items()]})
+    plugin.log('moved {} from the elementsd wallet we had to ours: {} paying {} sat{}'.format(
+        ', '.join('{} of {}'.format(units, a) for a, units in gone.items()), txid, fee,
+        ' of ours' if ours else ''))
+    return txid
+
+
+def migrate_step(plugin):
+    """Move what we can now; True once there is nothing left to do."""
+    old = old_wallet(plugin)
+    if old is None:
+        return True
+    pending = False
+    for txid, tx in old_transactions(plugin, old).items():
+        pending = pending or not tx['blockheight']
+        if not plugin.history.get(txid, {}).get('moved'):
+            note_history(plugin, txid, tx)
+    # Its largest L-BTC coin (for the fee) first, then the assets.
+    utxos = sorted(old.call('listunspent', 1), key=lambda u: -u['amount'])
+    lbtc = [u for u in utxos if u['asset'] == lbtc_asset(plugin)]
+    utxos = lbtc[:1] + [u for u in utxos if u not in lbtc] + lbtc[1:]
+    if utxos and move_coins(plugin, old, utxos[:MOVE_INPUTS]):
+        return False
+    if pending or old.call('listlockunspent'):
+        return False
+    for c in our_channels(plugin):
+        if 'close_to_addr' in c and old.call('getaddressinfo', c['close_to_addr']).get('ismine'):
+            return False
+    elements(plugin).call('unloadwallet', plugin.get_option('assetchan-elements-wallet'), False)
+    plugin.log('the elementsd wallet we had is empty and no channel needs it: unloaded it')
+    return True
+
+
+def migrate(plugin):
+    """migrate_step() at each new block, until it's done."""
+    trouble = None
+    while True:
+        plugin.new_block.wait()
+        plugin.new_block.clear()
+        try:
+            if migrate_step(plugin):
+                return
+            trouble = None
+        except Exception as e:
+            # (not at every block: it may be a while before there is L-BTC)
+            if str(e) != trouble:
+                trouble = str(e)
+                plugin.log('moving the elementsd wallet we had to ours: {} (retrying every block)'
+                           .format(e), level='warn')
+
+
+@plugin.method('assetchan-migrate')
+def assetchan_migrate(plugin, asset, amount):
+    """Move {amount} units of {asset} (an asset id, or 'lbtc') from the
+    elementsd wallet assetchan-elements-wallet, which pays the fee, to ours."""
+    asset, amount = asset_named(plugin, asset), int(amount)
+    old = old_wallet(plugin)
+    if old is None:
+        raise RpcException('there is no elementsd wallet to move it from'
+                           ' (assetchan-elements-wallet)')
+    # sendtoaddress address amount comment comment_to subtractfeefromamount
+    #               replaceable conf_target estimate_mode avoid_reuse assetlabel
+    return {'txid': old.call('sendtoaddress', new_address(plugin), coins(amount), '', '',
+                             False, False, None, None, None, asset)}
 
 
 # ------------------------------------------------------------ notifications
@@ -1409,14 +1680,18 @@ def init(options, configuration, plugin, **kwargs):
             check_asset(a)
     except RpcException as e:
         return {'disable': 'assetchan-asset: {}'.format(e)}
-    if options['assetchan-close-to'] not in ('elements', 'none'):
-        return {'disable': "assetchan-close-to must be 'elements' or 'none'"}
     load_invoice_assets(plugin)
+    load_history(plugin)
+    # (lightningd leaves a flag that isn't set out of options)
+    if plugin.get_option('assetchan-migrate-wallet'):
+        if not plugin.get_option('assetchan-elements-wallet'):
+            return {'disable': 'assetchan-migrate-wallet needs assetchan-elements-wallet'}
+        threading.Thread(target=migrate, args=(plugin,), daemon=True).start()
     plugin.node_id = plugin.rpc.getinfo()['id']
     threading.Thread(target=asset_gossip_loop, args=(plugin,), daemon=True).start()
-    plugin.log('fee reserve {}..{} sat (default {}), closing to {}'.format(
+    plugin.log('fee reserve {}..{} sat (default {})'.format(
         options['assetchan-min-fee-reserve'], options['assetchan-max-fee-reserve'],
-        options['assetchan-default-fee-reserve'], options['assetchan-close-to']))
+        options['assetchan-default-fee-reserve']))
 
 
 plugin.add_option('assetchan-asset', None,
@@ -1431,13 +1706,9 @@ plugin.add_option('assetchan-max-fee-reserve', 10000,
 plugin.add_option('assetchan-default-fee-reserve', 2000,
                   'L-BTC fee reserve (sat) assetchan-open puts up by default',
                   opt_type='int')
-plugin.add_option('assetchan-max-sweep-fee', 20000,
-                  'Most L-BTC (sat) we pay for one sweep of an asset output after a'
-                  ' unilateral close (only with a core that hands us asset sweeps)',
-                  opt_type='int')
 plugin.add_option('assetchan-dual-fund-match', 0,
                   'Percent of what the opener puts into a dual-funded asset channel that we'
-                  ' put in too, from elementsd (0: nothing)', opt_type='int')
+                  ' put in too, from our wallet (0: nothing)', opt_type='int')
 plugin.add_option('assetchan-dual-fund-max', 0,
                   'Most units we put into one dual-funded asset channel (0: no limit)',
                   opt_type='int')
@@ -1445,12 +1716,13 @@ plugin.add_option('assetchan-gossip-interval', 300,
                   'Seconds between two rounds of asset gossip (our asset channels, and those'
                   ' we heard of, sent to every peer); a channel is forgotten after 900',
                   opt_type='int')
-plugin.add_option('assetchan-close-to', 'elements',
-                  "Where our asset goes when a channel closes: a fresh address of"
-                  " elementsd's wallet (elements), or whatever core picks (none)")
 plugin.add_option('assetchan-elements-rpc', None,
                   "elementsd's JSON-RPC as http://user:password@host:port"
                   ' (default: the bitcoin-rpcuser/-rpcpassword/-rpcconnect/-rpcport settings)')
 plugin.add_option('assetchan-elements-wallet', '',
-                  "elementsd wallet to use (default: elementsd's default wallet)")
+                  'The elementsd wallet that held our assets before our own wallet did,'
+                  ' if there was one: assetchan-migrate moves assets out of it')
+plugin.add_flag_option('assetchan-migrate-wallet',
+                       'Move everything in assetchan-elements-wallet to our wallet, and unload it'
+                       " once no channel closes to it any more.  Only if it was this node's alone!")
 plugin.run()

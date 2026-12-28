@@ -13,9 +13,10 @@ COIN = 10**8
 
 
 class ElementsError(RpcException):
-    """An elementsd RPC call failed."""
-    def __init__(self, message):
+    """An elementsd RPC call failed (elements_code: its error code, if it has one)."""
+    def __init__(self, message, elements_code=None):
         super().__init__(message, code=-1)
+        self.elements_code = elements_code
 
 
 class ElementsRpc:
@@ -51,9 +52,10 @@ class ElementsRpc:
             raise ElementsError('elementsd {}: unexpected reply {!r}'.format(method, body[:200]))
         err = resp.get('error')
         if err:
+            code = None
             if isinstance(err, dict):
-                err = err.get('message', err)
-            raise ElementsError('elementsd {}: {}'.format(method, err))
+                code, err = err.get('code'), err.get('message', err)
+            raise ElementsError('elementsd {}: {}'.format(method, err), code)
         return resp.get('result')
 
 
@@ -83,9 +85,9 @@ def config_value(cfg, name, default=None):
 
 
 # ------------------------------------------------- transaction (de)serialization
-# Enough of Elements' transaction format to splice transactions together:
-# the plugin adds L-BTC inputs and outputs to core's asset sweeps, and has
-# elementsd sign only those, so it puts core's witness for input 0 back.
+# Enough of Elements' transaction format to put transactions together: the
+# plugin builds its own, and adds L-BTC inputs and outputs to core's asset
+# sweeps, whose input 0 keeps core's witness.
 # https://github.com/ElementsProject/elements/blob/master/doc/elements-tx-format.md
 
 class _Reader:

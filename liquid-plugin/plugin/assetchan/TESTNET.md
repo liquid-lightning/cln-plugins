@@ -5,6 +5,10 @@ The cases of `tests/test_assetchan.py`, run by hand on Liquid testnet
 this branch and the `contrib/assetchan` plugin. Explorer:
 https://blockstream.info/liquidtestnet/tx/TXID
 
+This run is from when elementsd's wallet held the nodes' assets and paid their
+fees. Now lightningd's wallet does (DESIGN.md §10), so where it says a node's
+elementsd address or wallet, it is the node's own.
+
 ## Setup
 
 - `elementsd` on `liquidtestnet` (synced, `-txindex=1`), its RPC on

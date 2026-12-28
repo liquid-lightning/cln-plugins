@@ -61,7 +61,7 @@ cargo test
 
 ## Related repositories
 
-- [Core Lightning fork](https://github.com/MarkCherepovskyi/lightning) with the asset-channel core changes
+- [Core Lightning fork](https://github.com/liquid-lightning/lightning) with the asset-channel core changes
 - [swap-plugin](https://github.com/liquid-lightning/swap-plugin), which calls this plugin
 
 ## Licence

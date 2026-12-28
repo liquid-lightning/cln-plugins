@@ -1,9 +1,11 @@
 #!/bin/sh
 # lightningd nodes from this tree (A to F) with the assetchan plugin, on
 # the real Liquid testnet (test coins only) by default, or on a Liquid regtest.
-# elementsd is reached over RPC at $ELEMENTS_RPC; its wallet funds the
-# channels and takes the assets back at close.  The nodes talk to each other
-# over localhost.
+# elementsd is reached over RPC at $ELEMENTS_RPC.  The nodes' own wallets fund
+# the channels and take the assets back at close: send L-BTC and the asset to
+# an address of `cli A newaddr bech32`, or have `cli A assetchan-migrate ASSET
+# AMOUNT` (lbtc for L-BTC) move some from elementsd's wallet $ELEMENTS_WALLET.
+# The nodes talk to each other over localhost.
 #
 #   plugin/assetchan/nodes.sh start A [lightningd options...]
 #   plugin/assetchan/nodes.sh stop A

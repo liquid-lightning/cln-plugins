@@ -5,6 +5,9 @@ aliases: [Asset channel transactions, Asset tx layouts]
 
 # Asset Transactions
 
+> [!warning] Older than the asset wallet
+> This note is from when an `elementsd` wallet held a node's assets, paid for opens and got the closes. lightningd's own wallet does all that now, with one L-BTC balance for every fee, and `assetchan-close-to` is gone: where it says elementsd's wallet or address, read the node's own. See DESIGN.md §10 (`plugin/assetchan/DESIGN.md`). Line numbers are of that time too.
+
 This note gives the exact shape of every transaction an asset channel produces on Liquid: funding, commitment, HTLC-success/timeout, mutual close and the post-close sweeps. For each one it lists the inputs, outputs, assets, amounts, sequences and locktimes, which signature (and sighash) goes on which input and why, and the weight estimates core uses. It is the reference behind [[Liquid Asset Channels]] and [[Asset Channel Lifecycle]].
 
 ## 1. Elements background (what every table below assumes)

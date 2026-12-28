@@ -1,9 +1,9 @@
 """Asset channels with the contrib/assetchan plugin (DESIGN.md section 6,
 steps 4 and 5): A-B-C on liquid-regtest, asset channels A-B and B-C funded
-by elementsd, an L-BTC channel A-B alongside, an asset invoice on C paid from
-A, a wrong-asset payment refused, a mutual close that lands the asset at the
-elementsd close addresses; a unilateral close by either side, each sweeping
-its asset output with L-BTC from its CLN wallet for the fee; a unilateral close
+by the nodes' own wallets, an L-BTC channel A-B alongside, an asset invoice on
+C paid from A, a wrong-asset payment refused, a mutual close that lands the
+asset in both wallets; a unilateral close by either side, each sweeping its
+asset output with L-BTC of its wallet for the fee; a unilateral close
 with an HTLC in flight, resolved on-chain by HTLC txs or direct spends; and
 a revoked commitment, penalized by the victim.  test_gossip (step 7): five
 nodes with private asset channels next to announced L-BTC ones, and what
@@ -31,22 +31,20 @@ CHANNEL_UNITS = 100_000     # asset base units in each asset channel
 FEE_RESERVE = 2000          # L-BTC sats next to each asset channel
 PAY_UNITS = 1000
 HTLC_UNITS = 2000           # the HTLC the on-chain tests leave in flight
-# What a node's wallet may pay in fees for one close: a few txs, each at
-# most ten fee reserves (near a deadline, at regtest's high feerates) plus
-# dust change.
-# (At regtest's default 15000 perkw an Elements change output costs ~4,000
-# sat: leftover L-BTC short of that goes to the fee.)
+# A sweep near its deadline pays up to ten fee reserves, plus change too
+# small to be worth an output.  (At regtest's default 15000 perkw an Elements
+# change output costs ~4,000 sat: leftover L-BTC short of that goes to the fee.)
 CHANGE_SLACK = 5000
-MAX_FEES = 4 * (10 * FEE_RESERVE + CHANGE_SLACK)
+WALLET_SATS = 50_000        # each L-BTC coin fund_wallets() gives
 
 sys.path.insert(0, PLUGIN_DIR)
-from elements import base_units as units  # noqa: E402  (elementsd decimal -> base units)
+from elements import base_units as units, coins  # noqa: E402  (elementsd decimal <-> base units)
 
 
-def wallet_units(bitcoind, asset):
-    """Units of asset in elementsd's wallet."""
-    return sum(units(u['amount']) for u in bitcoind.rpc.listunspent(0)
-               if u['asset'] == asset)
+def wallet_units(node, asset, address=None):
+    """Units of asset in the node's wallet (those paid to address, if given)."""
+    return sum(o['units'] for o in node.rpc.listfunds()['asset_outputs']
+               if o['asset'] == asset and address in (None, o['address']))
 
 
 def channel(node, channel_id):
@@ -65,7 +63,7 @@ def settled(*nodes):
 
 
 def wallet_sats(node):
-    """L-BTC sats in the node's CLN wallet."""
+    """L-BTC sats in the node's wallet."""
     return sum(o['amount_msat'] for o in node.rpc.listfunds()['outputs']) // 1000
 
 
@@ -92,20 +90,39 @@ def issue_asset(bitcoind):
     return asset
 
 
-def wallet_tx_vout(bitcoind, txid):
-    """Outputs of a tx of elementsd's wallet, mined or not."""
-    return bitcoind.rpc.decoderawtransaction(bitcoind.rpc.gettransaction(txid)['hex'])['vout']
+def fund_wallets(bitcoind, nodes, asset, amount=10 * CHANNEL_UNITS, lbtc_coins=4):
+    """Pay each node a coin of asset (unless amount is 0) and some of L-BTC."""
+    txids = []
+    for n in nodes:
+        for _ in range(lbtc_coins):
+            txids.append(bitcoind.rpc.sendtoaddress(n.rpc.newaddr('bech32')['bech32'],
+                                                    coins(WALLET_SATS)))
+        if amount:
+            txids.append(bitcoind.rpc.sendtoaddress(n.rpc.newaddr('bech32')['bech32'], coins(amount),
+                                                    '', '', False, False, None, None, None, asset))
+    bitcoind.generate_block(1, wait_for_mempool=txids)
+    sync_blockheight(bitcoind, nodes)
 
 
-def mine_spends_of(bitcoind, nodes, txid, want, maxblocks=30, since=None, vout=None):
+def mined_tx(bitcoind, txid, back=10):
+    """A tx mined in one of the last blocks."""
+    tip = bitcoind.rpc.getblockcount()
+    for height in range(tip, tip - back, -1):
+        blockhash = bitcoind.rpc.getblockhash(height)
+        if txid in bitcoind.rpc.getblock(blockhash)['tx']:
+            return bitcoind.rpc.getrawtransaction(txid, True, blockhash)
+    raise ValueError('{} not in the last {} blocks'.format(txid, back))
+
+
+def mine_spends_of(bitcoind, nodes, txid, want, maxblocks=30, since=None, vouts=None):
     """Mine block by block (letting the nodes react to each) until `want`
-    txs spending txid (its output vout, if given) got mined, counting those in
-    blocks from height `since` on too; return them by txid."""
+    txs spending txid (its outputs vouts, if given) got mined, counting those
+    in blocks from height `since` on too; return them by txid."""
     mined = {}
 
     def scan(blockhash):
         for tx in bitcoind.rpc.getblock(blockhash, 2)['tx']:
-            if any(vin.get('txid') == txid and vout in (None, vin.get('vout'))
+            if any(vin.get('txid') == txid and (vouts is None or vin['vout'] in vouts)
                    for vin in tx['vin']):
                 mined[tx['txid']] = bitcoind.rpc.getrawtransaction(tx['txid'], True, blockhash)
 
@@ -127,34 +144,24 @@ def spends_from(tx, txid):
     return [(i, vin['vout']) for i, vin in enumerate(tx['vin']) if vin.get('txid') == txid]
 
 
-def close_units(bitcoind, asset, address):
-    """Units of asset at address, in elementsd's wallet."""
-    return sum(units(u['amount']) for u in bitcoind.rpc.listunspent(0)
-               if u['asset'] == asset and u['address'] == address)
-
-
-def paid_by_wallet(bitcoind, tx, *nodes):
-    """A sweep of an asset output (input 0): core paid its L-BTC fee with
-    coins of one of the nodes' CLN wallets (not elementsd's)."""
+def paid_by(node, bitcoind, tx):
+    """A sweep of an asset output (input 0): the L-BTC fee (returned) came
+    from the node's wallet."""
     lbtc = bitcoind.rpc.dumpassetlabels()['bitcoin']
+    ours = {(o['txid'], o['output']) for o in node.rpc.listfunds(spent=True)['outputs']}
     assert len(tx['vin']) >= 2 and units(tx['fee'][lbtc]) > 0
     # Its fee is capped: ten fee reserves at most (near a deadline), plus
     # change too small to be worth its own output.
     assert units(tx['fee'][lbtc]) <= 10 * FEE_RESERVE + CHANGE_SLACK
-    coins = [{(o['txid'], o['output']) for o in n.rpc.listfunds(spent=True)['outputs']}
-             for n in nodes]
-    ins = {(vin['txid'], vin['vout']) for vin in tx['vin'][1:]}
-    assert any(ins <= mine for mine in coins), (ins, coins)
+    for vin in tx['vin'][1:]:
+        assert (vin['txid'], vin['vout']) in ours
+    return units(tx['fee'][lbtc])
 
 
-def open_asset_channel(bitcoind, l1, l2, asset, fund_wallets=True):
-    """l1 opens an asset channel to l2, funded by elementsd; both get some
-    L-BTC in their CLN wallets (unless fund_wallets is false), as core pays
-    the fees of asset sweeps with it.  Returns assetchan-open's result once
-    the channel is usable."""
-    if fund_wallets:
-        for n in (l1, l2):
-            n.fundwallet(10**6)
+def open_asset_channel(bitcoind, l1, l2, asset):
+    """l1 opens an asset channel to l2, funded by its wallet (see
+    fund_wallets).  Returns assetchan-open's result once the channel is
+    usable."""
     l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
     res = l1.rpc.call('assetchan-open', {'id': l2.info['id'], 'amount': CHANNEL_UNITS,
                                          'asset': asset, 'fee_reserve': FEE_RESERVE})
@@ -162,10 +169,6 @@ def open_asset_channel(bitcoind, l1, l2, asset, fund_wallets=True):
     bitcoind.generate_block(6, wait_for_mempool=res['txid'])
     wait_normal(l1, chan)
     wait_normal(l2, chan)
-    # Both sides close to elementsd's wallet: close_to at open, and the
-    # openchannel hook on the other side.
-    for n in (l1, l2):
-        assert bitcoind.rpc.getaddressinfo(channel(n, chan)['close_to_addr'])['ismine']
     return res
 
 
@@ -207,20 +210,25 @@ def test_open_pay_close(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
 
     l1, l2, l3 = node_factory.get_nodes(3, opts=node_opts(bitcoind, asset))
+    fund_wallets(bitcoind, [l1, l2], asset)
 
-    # Asset channels l1-l2 and l2-l3, funded by elementsd's wallet (one at a
-    # time, so the second can spend the first one's change).
+    # Asset channels l1-l2 and l2-l3, each funded by its opener's wallet.
     funding = {}
     for opener, peer in ((l1, l2), (l2, l3)):
+        before = wallet_sats(opener)
         res = open_asset_channel(bitcoind, opener, peer, asset)
         assert res['asset'] == asset and res['fee_reserve'] == FEE_RESERVE
         # The asset to the 2-of-2 at output n, the L-BTC fee reserve at n+1.
-        vout = wallet_tx_vout(bitcoind, res['txid'])
+        tx = mined_tx(bitcoind, res['txid'])
+        vout = tx['vout']
         out = res['outnum']
         assert vout[out]['asset'] == asset and units(vout[out]['value']) == CHANNEL_UNITS
         assert vout[out + 1]['asset'] == lbtc and units(vout[out + 1]['value']) == FEE_RESERVE
         assert vout[out + 1]['scriptPubKey']['hex'] == vout[out]['scriptPubKey']['hex']
         funding[opener] = res['channel_id']
+        # The wallet has the rest.
+        assert wallet_units(opener, asset) == 9 * CHANNEL_UNITS
+        assert wallet_sats(opener) == before - FEE_RESERVE - units(tx['fee'][lbtc])
 
     ch12 = channel(l1, funding[l1])
     assert ch12['asset'] == asset
@@ -283,8 +291,8 @@ def test_open_pay_close(node_factory, bitcoind):
     settled(l1, l2, l3)
 
     # 3. Mutual close of the l1-l2 asset channel: each side's asset goes to
-    #    its elementsd close address, the L-BTC reserve pays the fee.
-    before = wallet_units(bitcoind, asset)
+    #    its wallet, the L-BTC reserve pays the fee.
+    before = {n: wallet_units(n, asset) for n in (l1, l2)}
     l1_units = channel(l1, funding[l1])['to_us_msat'] // 1000
     l2_units = channel(l2, funding[l1])['to_us_msat'] // 1000
     assert l1_units + l2_units == CHANNEL_UNITS
@@ -300,18 +308,17 @@ def test_open_pay_close(node_factory, bitcoind):
     close_to = {channel(node, funding[l1])['close_to_addr'] for node in (l1, l2)}
     assert {v['scriptPubKey']['address'] for v in asset_outs} == close_to
     assert sum(units(v['value']) for v in tx['vout'] if v.get('asset') == lbtc) == FEE_RESERVE
-    assert wallet_units(bitcoind, asset) == before + CHANNEL_UNITS
+    sync_blockheight(bitcoind, [l1, l2])
+    assert wallet_units(l1, asset) == before[l1] + l1_units
+    assert wallet_units(l2, asset) == before[l2] + l2_units
 
-    # The elementsd side of the plugin: an address, a send, the balances.
-    addr = l1.rpc.call('assetchan-newaddr', {})['address']
-    txid = l1.rpc.call('assetchan-send', {'addr': addr, 'asset': asset, 'amount': 10})['txid']
-    vout = wallet_tx_vout(bitcoind, txid)
-    assert any(v.get('asset') == asset and units(v['value']) == 10
-               and v['scriptPubKey']['address'] == addr for v in vout)
-    bitcoind.generate_block(1, wait_for_mempool=txid)
+    # The wallet by asset, as the plugin shows it.
     funds = l1.rpc.call('assetchan-funds', {})
-    assert funds['elements'][asset] == wallet_units(bitcoind, asset)
+    assert funds['elements'] == {asset: wallet_units(l1, asset), 'bitcoin': wallet_sats(l1)}
     assert [c['asset'] for c in funds['channels'] if c['state'] == 'CHANNELD_NORMAL'] == ['lbtc']
+
+    # elementsd's own wallet had no part in any of this.
+    assert bitcoind.rpc.listlockunspent() == []
 
     # Nobody crashed processing all that.
     bitcoind.generate_block(1)
@@ -325,12 +332,12 @@ def test_unilateral_close(node_factory, bitcoind, closer):
     """Force-close an asset channel (no HTLC in flight).  The commitment
     spends both funding outputs, the asset and the L-BTC fee reserve, which
     pays its anchors and fee.  Then each side sweeps its asset output to its
-    elementsd close address, core paying the L-BTC fee from its CLN
-    wallet."""
+    wallet, core paying the L-BTC fee from there too."""
     lbtc = bitcoind.rpc.dumpassetlabels()['bitcoin']
     asset = issue_asset(bitcoind)
 
     l1, l2 = node_factory.get_nodes(2, opts=node_opts(bitcoind, asset))
+    fund_wallets(bitcoind, [l1, l2], asset)
     res = open_asset_channel(bitcoind, l1, l2, asset)
     funding_txid, outnum, chan = res['txid'], res['outnum'], res['channel_id']
     close_to = {n: channel(n, chan)['close_to_addr'] for n in (l1, l2)}
@@ -339,7 +346,7 @@ def test_unilateral_close(node_factory, bitcoind, closer):
     pay(l1, l2, asset, PAY_UNITS, 'balance')
     want_units = {l1: CHANNEL_UNITS - PAY_UNITS, l2: PAY_UNITS}
     wallet_before = {n: wallet_sats(n) for n in (l1, l2)}
-    elements_before = wallet_units(bitcoind, asset)
+    units_before = {n: wallet_units(n, asset) for n in (l1, l2)}
 
     # The closer's peer is offline, so `close` goes unilateral.
     closing, other = (l1, l2) if closer == 'opener' else (l2, l1)
@@ -363,30 +370,30 @@ def test_unilateral_close(node_factory, bitcoind, closer):
     # closer its to_local once its CSV delay is over.
     other.start()
     sweeps = mine_spends_of(bitcoind, [l1, l2], commit_txid, 2)
-    by_node = {}
+    by_node, fees = {}, {}
     for tx in sweeps.values():
         asset_outs = [v for v in tx['vout'] if v.get('asset') == asset]
         node = only_one([n for n in (l1, l2)
                          if only_one(asset_outs)['scriptPubKey']['address'] == close_to[n]])
         by_node[node] = tx
         # Input 0 is the asset output, in full to the close address; the
-        # fee is L-BTC from the node's CLN wallet, the rest of which comes back.
+        # fee is L-BTC of the wallet, the rest of which comes back.
         assert units(asset_outs[0]['value']) == want_units[node]
         assert tx['vin'][0]['txid'] == commit_txid
         assert commit['vout'][tx['vin'][0]['vout']]['asset'] == asset
         assert all(vin['txid'] != commit_txid for vin in tx['vin'][1:])
-        paid_by_wallet(bitcoind, tx, node)
+        fees[node] = paid_by(node, bitcoind, tx)
     assert set(by_node) == {l1, l2}
     to_self_delay = channel(closing, chan)['our_to_self_delay']
     assert by_node[closing]['vin'][0]['sequence'] == to_self_delay
     assert by_node[other]['vin'][0]['sequence'] == 1
 
-    # The assets are in elementsd's wallet; each node's wallet paid a little.
-    assert wallet_units(bitcoind, asset) == elements_before + CHANNEL_UNITS
+    # The assets are in the nodes' wallets, which only paid the fees.
     bitcoind.generate_block(1)
     sync_blockheight(bitcoind, [l1, l2])
     for n in (l1, l2):
-        assert wallet_before[n] - 10000 < wallet_sats(n) < wallet_before[n]
+        assert wallet_units(n, asset) == units_before[n] + want_units[n]
+        assert wallet_sats(n) == wallet_before[n] - fees[n]
 
     # Bookkeeper: the channel accounts (in asset units) close out at zero.
     for n in (l1, l2):
@@ -405,7 +412,7 @@ def test_unilateral_close(node_factory, bitcoind, closer):
 def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
     """Force-close an asset channel with an HTLC in flight from l1 (the
     opener) to l2.  HTLC outputs are in the asset: HTLC txs pay no fee and
-    whoever broadcasts one adds L-BTC from its CLN wallet, as for a sweep of an
+    whoever broadcasts one adds L-BTC of its wallet, as for a sweep of an
     HTLC output of the peer's commitment.  Depending on who closes and
     whether l2 knows the preimage, the HTLC is resolved by:
 
@@ -423,10 +430,20 @@ def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
                   else ['-WIRE_UPDATE_FULFILL_HTLC*2'])
     opts = node_opts(bitcoind, asset)
     l1, l2 = node_factory.get_nodes(2, opts=[opts, {**opts, 'disconnect': disconnect}])
+    fund_wallets(bitcoind, [l1, l2], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     pay(l1, l2, asset, PAY_UNITS, 'balance')
     close_to = {n: channel(n, chan)['close_to_addr'] for n in (l1, l2)}
     wallet_before = {n: wallet_sats(n) for n in (l1, l2)}
+    fees = {l1: 0, l2: 0}
+
+    def owner(tx):
+        """The node whose wallet paid for a sweep: note the fee."""
+        coin = (tx['vin'][1]['txid'], tx['vin'][1]['vout'])
+        node = only_one([n for n in (l1, l2) if coin in {
+            (o['txid'], o['output']) for o in n.rpc.listfunds(spent=True)['outputs']}])
+        fees[node] += paid_by(node, bitcoind, tx)
+        return node
 
     if outcome == 'timeout':
         # l2 doesn't know this payment.
@@ -455,12 +472,12 @@ def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
     # Every asset output of the commitment gets spent: to_local by the
     # closer after its delay and to_remote by the other side, as in
     # test_unilateral_close, and the HTLC by whoever wins it.  Each spend
-    # takes one output, as its input 0, and pays L-BTC from the CLN wallet.
+    # takes one output, as its input 0, and pays L-BTC of its wallet.
     first_block = bitcoind.rpc.getblockcount() + 1
-    spends = mine_spends_of(bitcoind, [l1, l2], commit_txid, 3, maxblocks=40)
+    spends = mine_spends_of(bitcoind, [l1, l2], commit_txid, 3, maxblocks=40, vouts=asset_outs)
     for tx in spends.values():
         assert [i for i, _ in spends_from(tx, commit_txid)] == [0]
-        paid_by_wallet(bitcoind, tx, l1, l2)
+        owner(tx)
     htlc_spend = only_one([tx for tx in spends.values()
                            if spends_from(tx, commit_txid) == [(0, htlc_n)]])
     witness = htlc_spend['vin'][0]['txinwitness']
@@ -486,10 +503,10 @@ def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
         # (maybe while the other spends were still being waited for).
         # (Its L-BTC change may fund another sweep: we want output 0's.)
         sweep = only_one(list(mine_spends_of(bitcoind, [l1, l2], htlc_spend['txid'], 1,
-                                             since=first_block, vout=0).values()))
+                                             since=first_block, vouts=[0]).values()))
         assert spends_from(sweep, htlc_spend['txid'])[0] == (0, 0)
         assert sweep['vin'][0]['sequence'] == channel(winner, chan)['our_to_self_delay']
-        paid_by_wallet(bitcoind, sweep, winner)
+        assert owner(sweep) == winner
         final = sweep
     else:
         # Taken directly from the peer's commitment: `<sig> <preimage or
@@ -516,17 +533,27 @@ def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
         assert only_one(l2.rpc.listinvoices('in-flight')['invoices'])['status'] == 'paid'
 
     # Each side's asset is at its close address: l2 its balance, plus the
-    # HTLC if it succeeded, and l1 the rest.  Their CLN wallets' L-BTC only
+    # HTLC if it succeeded, and l1 the rest.  Their wallets' L-BTC only
     # paid fees: at regtest's high default feerates each tx (the anchor
     # spend, the HTLC tx or sweep, the sweeps of delayed outputs) pays up to
     # the channel's fee reserve, and up to ten near an HTLC's deadline.
     l2_units = PAY_UNITS + (HTLC_UNITS if outcome == 'success' else 0)
-    assert close_units(bitcoind, asset, close_to[l1]) == CHANNEL_UNITS - l2_units
-    assert close_units(bitcoind, asset, close_to[l2]) == l2_units
     bitcoind.generate_block(1)
     sync_blockheight(bitcoind, [l1, l2])
+    assert wallet_units(l1, asset, close_to[l1]) == CHANNEL_UNITS - l2_units
+    assert wallet_units(l2, asset, close_to[l2]) == l2_units
+    # (The closer bumps its commitment through its anchor if it has an HTLC to
+    # resolve in time: that costs the fee, less what the anchor held.)
+    lbtc = bitcoind.rpc.dumpassetlabels()['bitcoin']
+    anchors = {v['n']: units(v['value']) for v in commit['vout']
+               if v.get('asset') == lbtc and v['scriptPubKey']['type'] != 'fee'}
+    for height in range(first_block - 1, bitcoind.rpc.getblockcount() + 1):
+        for tx in bitcoind.rpc.getblock(bitcoind.rpc.getblockhash(height), 2)['tx']:
+            for _, vout in spends_from(tx, commit_txid):
+                if vout in anchors:
+                    fees[closing] += units(tx['fee'][lbtc]) - anchors[vout]
     for n in (l1, l2):
-        assert wallet_before[n] - MAX_FEES < wallet_sats(n) < wallet_before[n]
+        assert wallet_sats(n) == wallet_before[n] - fees[n]
 
     # A sweep whose input someone else spent never confirms: it must stop
     # holding wallet L-BTC (rebuilt every block, it used to keep its coins
@@ -551,15 +578,15 @@ def test_htlc_onchain(node_factory, bitcoind, closer, outcome):
 def test_penalty(node_factory, bitcoind, cheater):
     """The cheater broadcasts a revoked commitment of an asset channel, with
     an HTLC from it to the victim in it.  The victim takes everything to its
-    elementsd close address: the cheater's to_local and the HTLC with the
-    revocation key, and its own to_remote, each in a sweep paid with L-BTC
-    from its CLN wallet."""
+    wallet: the cheater's to_local and the HTLC with the revocation key, and
+    its own to_remote, each in a sweep paid with L-BTC from there."""
     asset = issue_asset(bitcoind)
 
     # Identical feerates: no gratuitous commitments to update them.
     opts = {**node_opts(bitcoind, asset), 'may_reconnect': True,
             'feerates': (7500, 7500, 7500, 7500)}
     l1, l2 = node_factory.get_nodes(2, opts=opts)
+    fund_wallets(bitcoind, [l1, l2], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     bad, victim = (l1, l2) if cheater == 'opener' else (l2, l1)
     # Both get a balance.
@@ -595,7 +622,7 @@ def test_penalty(node_factory, bitcoind, cheater):
     victim_units = channel(victim, chan)['to_us_msat'] // 1000 - HTLC_UNITS
     close_to = channel(victim, chan)['close_to_addr']
     wallet_before = wallet_sats(victim)
-    elements_before = wallet_units(bitcoind, asset)
+    units_before = wallet_units(victim, asset)
 
     bad.stop()
     commit_txid = bitcoind.rpc.sendrawtransaction(cheat)
@@ -614,11 +641,11 @@ def test_penalty(node_factory, bitcoind, cheater):
     # the revocation key (`<sig> <1 or revocationpubkey> <wscript>`), the
     # victim's to_remote (`<sig> <wscript>`) after its 1-block CSV.
     spends = mine_spends_of(bitcoind, [victim], commit_txid, 3)
-    witness = {}
+    witness, fees = {}, 0
     for tx in spends.values():
         (innum, n), = spends_from(tx, commit_txid)
         assert innum == 0
-        paid_by_wallet(bitcoind, tx, victim)
+        fees += paid_by(victim, bitcoind, tx)
         out = only_one([v for v in tx['vout'] if v.get('asset') == asset])
         assert out['scriptPubKey']['address'] == close_to
         assert units(out['value']) == asset_outs[n]
@@ -627,12 +654,12 @@ def test_penalty(node_factory, bitcoind, cheater):
     assert len(witness[HTLC_UNITS]) == 3 and len(witness[HTLC_UNITS][1]) == 66
     assert len(witness[victim_units]) == 2
 
-    # All of the asset went to the victim; its CLN wallet paid the fees.
-    assert close_units(bitcoind, asset, close_to) == CHANNEL_UNITS
-    assert wallet_units(bitcoind, asset) == elements_before + CHANNEL_UNITS
+    # All of the asset went to the victim, whose wallet only paid the fees.
     bitcoind.generate_block(1)
     sync_blockheight(bitcoind, [victim])
-    assert wallet_before - MAX_FEES < wallet_sats(victim) < wallet_before
+    assert wallet_units(victim, asset, close_to) == CHANNEL_UNITS
+    assert wallet_units(victim, asset) == units_before + CHANNEL_UNITS
+    assert wallet_sats(victim) == wallet_before - fees
 
     bitcoind.generate_block(100)
     victim.daemon.wait_for_log('onchaind complete, forgetting peer')
@@ -653,6 +680,7 @@ def test_gossip(node_factory, bitcoind):
     opts = [node_opts(bitcoind, asset) for _ in range(5)]
     opts[4]['fee-base'] = 50000
     nodes = l1, l2, l3, l4, l5 = node_factory.get_nodes(5, opts=opts)
+    fund_wallets(bitcoind, [l1, l2, l3], asset)
     for a, b in ((l1, l2), (l2, l3), (l2, l4), (l1, l5), (l5, l4)):
         a.rpc.connect(b.info['id'], 'localhost', b.port)
 
@@ -678,6 +706,7 @@ def test_gossip(node_factory, bitcoind):
         res = opener.rpc.call('assetchan-open', {'id': peer.info['id'], 'amount': CHANNEL_UNITS,
                                                  'asset': asset, 'fee_reserve': FEE_RESERVE})
         bitcoind.generate_block(1, wait_for_mempool=res['txid'])
+        sync_blockheight(bitcoind, nodes)
         chans[(opener, peer)] = res['channel_id']
     for opener, peer in ((l1, l5), (l5, l4)):
         opener.fundwallet(10**7)
@@ -805,6 +834,7 @@ def test_asset_gossip(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
     opts = {**node_opts(bitcoind, asset), 'assetchan-gossip-interval': 5}
     nodes = l1, l2, l3, l4 = node_factory.get_nodes(4, opts=opts)
+    fund_wallets(bitcoind, [l1, l2, l3], asset)
     chans = [open_asset_channel(bitcoind, a, b, asset)['channel_id']
              for a, b in ((l1, l2), (l2, l3), (l3, l4))]
     sync_blockheight(bitcoind, nodes)
@@ -861,6 +891,7 @@ def test_forward_stays_in_asset(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
     opts = node_opts(bitcoind, asset)
     l1, l2, l3 = node_factory.get_nodes(3, opts=[opts, {**opts, 'plugin': FORWARD_TO}, opts])
+    fund_wallets(bitcoind, [l1, l2], asset)
     a12 = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     a23 = open_asset_channel(bitcoind, l2, l3, asset)['channel_id']
     l2.fundwallet(10**7)
@@ -914,6 +945,7 @@ def test_plugin_must_be_important(node_factory, bitcoind):
     l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'may_reconnect': True},
                                              {**opts, 'may_reconnect': True,
                                               'broken_log': 'Asset channel, but no asset channel plugin'}])
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
 
     l2.stop()
@@ -942,6 +974,7 @@ def test_hook_reserve_stays_above_dust(node_factory, bitcoind):
     l1, l2 = node_factory.get_nodes(2, opts=[opts, {**opts, 'dev-allowdustreserve': True,
                                                     'plugin': os.path.join(os.getcwd(), 'tests/plugins/zeroreserve.py'),
                                                     'reserve': '0sat'}])
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     l2.daemon.wait_for_log('Setting their reserve to 0sat')
     dust = channel(l2, chan)['dust_limit_msat']
@@ -961,6 +994,7 @@ def test_plain_payments_avoid_asset_channels(node_factory, bitcoind):
     reach: it names our first channel itself.)"""
     asset = issue_asset(bitcoind)
     l1, l2 = node_factory.get_nodes(2, opts=node_opts(bitcoind, asset))
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     before = channel(l1, chan)['to_us_msat']
 
@@ -1005,6 +1039,7 @@ def test_no_htlc_trimmed(node_factory, bitcoind):
     opts = node_opts(bitcoind, asset)
     # l2 hangs up instead of failing the HTLC, which stays in flight.
     l1, l2 = node_factory.get_nodes(2, opts=[opts, {**opts, 'disconnect': ['-WIRE_UPDATE_FAIL_HTLC']}])
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     for n in (l1, l2):
         assert channel(n, chan)['dust_limit_msat'] == 1000
@@ -1032,8 +1067,8 @@ def test_no_htlc_trimmed(node_factory, bitcoind):
     htlc_tx = only_one([tx for tx in spends.values()
                         if spends_from(tx, commit_txid) == [(0, htlc_n)]])
     assert units(htlc_tx['vout'][0]['value']) == 1
-    mine_spends_of(bitcoind, [l1, l2], htlc_tx['txid'], 1, since=first_block, vout=0)
-    wait_for(lambda: close_units(bitcoind, asset, close_to) == CHANNEL_UNITS)
+    mine_spends_of(bitcoind, [l1, l2], htlc_tx['txid'], 1, since=first_block, vouts=[0])
+    wait_for(lambda: wallet_units(l1, asset, close_to) == CHANNEL_UNITS)
     assert not l1.daemon.is_in_log('Could not find resolution')
     bitcoind.generate_block(100)
     l1.daemon.wait_for_log('onchaind complete, forgetting peer')
@@ -1096,7 +1131,7 @@ def test_lbtc_anchor_channel_onchain(node_factory, bitcoind):
 @unittest.skipIf(TEST_NETWORK != 'liquid-regtest', 'Liquid only')
 def test_sweep_waits_for_wallet_lbtc(node_factory, bitcoind):
     """l1 force-closes; l2's asset output (to_remote) can't pay its own fee,
-    and l2's CLN wallet has no L-BTC: core keeps rebuilding the sweep every
+    and l2's wallet has no L-BTC: core keeps rebuilding the sweep every
     block.  onchaind doesn't wait for a to_remote sweep, but lightningd keeps
     the channel past onchaind's 100 blocks (and a restart) until it's mined:
     once l2's wallet has some L-BTC the sweep pays with it, brings the asset
@@ -1104,8 +1139,8 @@ def test_sweep_waits_for_wallet_lbtc(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
     opts = node_opts(bitcoind, asset)
     l1, l2 = node_factory.get_nodes(2, opts=opts)
-    l1.fundwallet(10**6)
-    chan = open_asset_channel(bitcoind, l1, l2, asset, fund_wallets=False)['channel_id']
+    fund_wallets(bitcoind, [l1], asset)
+    chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     pay(l1, l2, asset, PAY_UNITS, 'balance')
     close_to = channel(l2, chan)['close_to_addr']
     assert wallet_sats(l2) == 0
@@ -1119,7 +1154,7 @@ def test_sweep_waits_for_wallet_lbtc(node_factory, bitcoind):
     l2.daemon.wait_for_log(r'onchaind complete, but our sweep of \S+ is not mined yet')
     assert not l2.daemon.is_in_log('onchaind complete, forgetting peer')
     assert channel(l2, chan)['state'] == 'ONCHAIN'
-    assert close_units(bitcoind, asset, close_to) == 0
+    assert wallet_units(l2, asset) == 0
 
     # A restart replays it all and still keeps the channel.
     l2.restart()
@@ -1127,13 +1162,11 @@ def test_sweep_waits_for_wallet_lbtc(node_factory, bitcoind):
 
     l2.fundwallet(10**6)
     for _ in range(10):
-        if close_units(bitcoind, asset, close_to) == PAY_UNITS:
+        if wallet_units(l2, asset, close_to) == PAY_UNITS:
             break
         bitcoind.generate_block(1)
         sync_blockheight(bitcoind, [l2])
-    assert close_units(bitcoind, asset, close_to) == PAY_UNITS
-    # (close_units counts the mempool too: mine it.)
-    bitcoind.generate_block(1)
+    assert wallet_units(l2, asset, close_to) == PAY_UNITS
     l2.daemon.wait_for_log(r'Asset sweep of \S+ is mined')
     l2.daemon.wait_for_log('onchaind complete, forgetting peer')
 
@@ -1144,8 +1177,8 @@ def test_recover_asset_channel(node_factory, bitcoind):
     """l2 loses its database and restores its asset channel from a static
     channel backup.  The backup carries the channel's asset, fee reserve and
     close script, so the restored stub is an asset channel: when l1 closes
-    it, l2 sweeps its asset to the close address it had (an address of the
-    asset wallet), paying the fee from its CLN wallet."""
+    it, l2 sweeps its asset to the close address it had, one of its wallet
+    (its seed is the same), and finds it there."""
     asset = issue_asset(bitcoind)
     opts = node_opts(bitcoind, asset)
     # (A restored stub knows neither their per-commitment point nor their
@@ -1155,6 +1188,7 @@ def test_recover_asset_channel(node_factory, bitcoind):
                                              {**opts, 'may_reconnect': True,
                                               'broken_log': r"onchaind-chan#[0-9]*: Could not find"
                                                             r" resolution for output .*: did \*we\* cheat\?"}])
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
     pay(l1, l2, asset, PAY_UNITS, 'balance')
     close_to = channel(l2, chan)['close_to_addr']
@@ -1164,14 +1198,17 @@ def test_recover_asset_channel(node_factory, bitcoind):
     os.unlink(os.path.join(l2.daemon.lightning_dir, TEST_NETWORK, 'lightningd.sqlite3'))
     l2.start()
     sync_blockheight(bitcoind, [l2])
-    # The new database has no wallet L-BTC (core pays the sweep's fee).
-    l2.fundwallet(10**6)
 
+    # (Before any block: l1 may have reconnected by itself already, been told
+    # that l2 doesn't know the channel, and closed it.  l2 has to be watching
+    # when that gets mined.)
     assert l2.rpc.recoverchannel(scb)['stubs'] == [chan]
     stub = channel(l2, chan)
     assert stub['asset'] == asset
     assert stub['fee_reserve_msat'] == FEE_RESERVE * 1000
     assert stub['close_to_addr'] == close_to
+    # The new database has no wallet L-BTC (core pays the sweep's fee).
+    l2.fundwallet(10**6)
 
     # l2 asks l1 to close (it can't reestablish a stub).  (l1 may be
     # reconnecting by itself: two connects at once can tear one down.)
@@ -1180,13 +1217,13 @@ def test_recover_asset_channel(node_factory, bitcoind):
     except RpcError as e:
         if 'disconnected during connection' not in str(e):
             raise
-    wait_for(lambda: channel(l1, chan)['state'] == 'AWAITING_UNILATERAL')
+    wait_for(lambda: channel(l1, chan)['state'] != 'CHANNELD_NORMAL')
     for _ in range(40):
-        if close_units(bitcoind, asset, close_to) == PAY_UNITS:
+        if wallet_units(l2, asset, close_to) == PAY_UNITS:
             break
         bitcoind.generate_block(1)
         sync_blockheight(bitcoind, [l1, l2])
-    assert close_units(bitcoind, asset, close_to) == PAY_UNITS
+    assert wallet_units(l2, asset, close_to) == PAY_UNITS
 
 
 def mempool_package(bitcoind, txid):
@@ -1209,6 +1246,7 @@ def test_anchor_bump_near_htlc_deadline(node_factory, bitcoind):
     opts = node_opts(bitcoind, asset)
     # l2 hangs up instead of failing the HTLC, so it stays in flight.
     l1, l2 = node_factory.get_nodes(2, opts=[opts, {**opts, 'disconnect': ['-WIRE_UPDATE_FAIL_HTLC']}])
+    fund_wallets(bitcoind, [l1], asset)
     chan = open_asset_channel(bitcoind, l1, l2, asset)['channel_id']
 
     # l2 doesn't know this payment.
@@ -1259,9 +1297,9 @@ def test_anchor_bump_near_htlc_deadline(node_factory, bitcoind):
     (_, anchor_n), = spends_from(tx, commit_txid)
     assert commit['vout'][anchor_n]['asset'] == lbtc
     assert units(commit['vout'][anchor_n]['value']) == 330
-    coins = {(o['txid'], o['output']) for o in l1.rpc.listfunds(spent=True)['outputs']}
+    ours = {(o['txid'], o['output']) for o in l1.rpc.listfunds(spent=True)['outputs']}
     others = {(vin['txid'], vin['vout']) for vin in tx['vin'] if vin['txid'] != commit_txid}
-    assert others and others <= coins
+    assert others and others <= ours
     assert units(tx['fee'][lbtc]) > FEE_RESERVE
     assert [v['scriptPubKey']['type'] for v in tx['vout']] == ['witness_v0_keyhash', 'fee']
 
@@ -1281,10 +1319,10 @@ def test_penalty_fee_cap_near_deadline(node_factory, bitcoind):
     asset = issue_asset(bitcoind)
     opts = node_opts(bitcoind, asset)
     l1, l2 = node_factory.get_nodes(2, opts=[{**opts, 'watchtime-blocks': 30}, opts])
+    # (Its wallet has a coin for each of its two sweeps.)
+    fund_wallets(bitcoind, [l1], asset)
     open_asset_channel(bitcoind, l1, l2, asset)
     victim, bad = l1, l2
-    # A wallet coin for each of its two sweeps.
-    victim.fundwallet(10**6)
     pay(l1, l2, asset, 10 * PAY_UNITS, 'balance')
     cheat = bad.rpc.dev_sign_last_tx(victim.info['id'])['tx']
     # That commitment gets revoked.
@@ -1331,7 +1369,7 @@ def test_penalty_fee_cap_near_deadline(node_factory, bitcoind):
     assert fees[0] <= FEE_RESERVE + CHANGE_SLACK
     assert FEE_RESERVE < fees[1] <= 10 * FEE_RESERVE + CHANGE_SLACK
     for tx in spends.values():
-        paid_by_wallet(bitcoind, tx, victim)
+        paid_by(victim, bitcoind, tx)
 
     bitcoind.generate_block(100)
     victim.daemon.wait_for_log('onchaind complete, forgetting peer')

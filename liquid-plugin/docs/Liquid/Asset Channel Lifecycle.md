@@ -5,6 +5,9 @@ aliases: [Asset channel flow, Asset channel lifecycle]
 
 # Asset Channel Lifecycle
 
+> [!warning] Older than the asset wallet
+> This note is from when an `elementsd` wallet held a node's assets, paid for opens and got the closes. lightningd's own wallet does all that now, with one L-BTC balance for every fee, and `assetchan-close-to` is gone: where it says elementsd's wallet or address, read the node's own. See DESIGN.md §10 (`plugin/assetchan/DESIGN.md`). Line numbers are of that time too.
+
 This note follows one asset channel from `assetchan-open` to the moment lightningd forgets it, naming the function and `file:line` that does each step. In order: open (plugin → lightningd → openingd ↔ peer), funding by elementsd, lock-in, payments and forwards, mutual close, unilateral close with the core-funded sweeps, and cleanup. The concepts are in [[Liquid Asset Channels]], and the exact transaction layouts in [[Asset Transactions]].
 
 > [!info] Line numbers

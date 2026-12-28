@@ -1,18 +1,23 @@
 #!/bin/sh
 # Run CLN's pytest suite on Liquid regtest (TEST_NETWORK=liquid-regtest) in
-# Docker, against the source tree this script is in.  Works on macOS too: the
-# tree is built for Linux in a Docker volume, one per checkout, kept between
-# runs so rebuilds are incremental (the first build takes a while).
+# Docker, with this plugin and its tests, against a checkout of the CLN fork:
+# $LIGHTNING_DIR, by default `lightning` next to this repository, with its
+# submodules (git submodule update --init --recursive).  Works on macOS too:
+# the tree is built for Linux in a Docker volume, one per checkout, kept
+# between runs so rebuilds are incremental (the first build takes a while).
 #
-#   contrib/assetchan/run-tests.sh                   # the asset channel tests
-#   contrib/assetchan/run-tests.sh -k open_pay       # ... some of them
-#   contrib/assetchan/run-tests.sh tests/test_closing.py -n 8
-#   contrib/assetchan/run-tests.sh logs DIR          # last run's test dirs to DIR
-#   contrib/assetchan/run-tests.sh clean             # remove the build volume
+#   ./run-tests.sh                   # the asset channel tests
+#   ./run-tests.sh -k open_pay       # ... some of them
+#   ./run-tests.sh tests/test_closing.py -n 8
+#   ./run-tests.sh logs DIR          # last run's test dirs to DIR
+#   ./run-tests.sh clean             # remove the build volume
 #
-# Arguments go to pytest.  Without a test file it runs tests/test_assetchan.py,
-# and without -n it uses -n 4.  The tree is copied in as git sees it: tracked
-# and untracked files, but not ignored ones.
+# Arguments go to pytest.  Without a test file it runs this plugin's
+# (test_assetchan.py, test_assetchan_wallet.py, test_dualfund.py) and the
+# fork's own that go with it (test_asset_wallet.py, test_dualfund_liquid.py),
+# and without -n it uses -n 4.  The checkout is copied in as git sees it:
+# tracked and untracked files, but not ignored ones.  The plugin goes in its
+# contrib/assetchan, and its tests in its tests/, next to CLN's fixtures.
 #
 # Environment: ASSETCHAN_TEST_NETWORK=regtest runs on Bitcoin regtest
 # instead (e.g. upstream's own tests, to check ordinary channels are
@@ -24,7 +29,13 @@
 set -e
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(git -C "$here" rev-parse --show-toplevel)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+root=${LIGHTNING_DIR:-$repo/../lightning}
+if [ ! -f "$root/lightningd/lightningd.c" ]; then
+	echo "no CLN checkout at $root: set LIGHTNING_DIR" >&2
+	exit 1
+fi
+root=$(cd "$root" && pwd)
 image=${ASSETCHAN_TEST_IMAGE:-assetchan/pytest}
 volume=${ASSETCHAN_TEST_VOLUME:-assetchan-pytest-$(printf '%s' "$root" | cksum | cut -d' ' -f1)}
 
@@ -60,10 +71,18 @@ for arg in "$@"; do
 	esac
 done
 [ $has_n = yes ] || set -- -n 4 "$@"
-[ $has_tests = yes ] || set -- "$@" tests/test_assetchan.py
+[ $has_tests = yes ] || set -- "$@" \
+	tests/test_assetchan.py tests/test_assetchan_wallet.py tests/test_dualfund.py \
+	tests/test_asset_wallet.py tests/test_dualfund_liquid.py
 
 list=$(mktemp "${TMPDIR:-/tmp}/assetchan-files.XXXXXX")
-trap 'rm -f "$list"' EXIT
+ours=$(mktemp -d "${TMPDIR:-/tmp}/assetchan-plugin.XXXXXX")
+trap 'rm -rf "$list" "$ours"' EXIT
+mkdir -p "$ours/contrib/assetchan" "$ours/contrib/evmchan" "$ours/tests/plugins"
+cp "$here"/*.py "$ours/contrib/assetchan/"
+cp "$repo/evm-plugin/hold.py" "$ours/contrib/evmchan/"	# (a test holds HTLCs with it)
+cp "$here"/tests/*.py "$ours/tests/"
+cp "$here"/tests/plugins/*.py "$ours/tests/plugins/"
 cd "$root"
 { git ls-files --recurse-submodules; git ls-files --others --exclude-standard; } \
 	| while IFS= read -r f; do [ -e "$f" ] && printf '%s\n' "$f"; done > "$list"
@@ -74,15 +93,17 @@ if tar --version 2> /dev/null | grep -q bsdtar; then
 	tarflags="--no-xattrs --no-mac-metadata"
 fi
 
+# Two archives, one after the other (tar -i, below).
 # shellcheck disable=SC2086
-COPYFILE_DISABLE=1 tar $tarflags -cf - -T "$list" \
+{ COPYFILE_DISABLE=1 tar $tarflags -cf - -T "$list" \
+	&& COPYFILE_DISABLE=1 tar $tarflags -cf - -C "$ours" .; } \
 	| docker run --rm -i --name "assetchan-pytest-$$" -v "$volume":/build \
 		-e TEST_DEBUG="${TEST_DEBUG:-}" -e KEEP_ALL="${ASSETCHAN_TEST_KEEP_ALL:-}" \
 		-e TEST_NETWORK="${ASSETCHAN_TEST_NETWORK:-liquid-regtest}" \
 		-e EXPERIMENTAL_DUAL_FUND="${EXPERIMENTAL_DUAL_FUND:-0}" \
 		"$image" sh -c '
 set -e
-tar -xf - -C /build 2> /dev/null
+tar -xif - -C /build 2> /dev/null
 cd /build
 if [ ! -f config.vars ]; then
 	echo "configuring ..."

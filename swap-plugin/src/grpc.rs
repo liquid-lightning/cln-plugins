@@ -81,8 +81,8 @@ async fn read_cert(path: &Path) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// elementsd's label for the chain's own asset in `getbalances` (and so in
-/// assetchan-funds): L-BTC is "bitcoin" there, every other asset its id.
+/// The chain's own asset in assetchan-funds, named as elementsd labels it:
+/// L-BTC is "bitcoin" there, every other asset its id.
 const ELEMENTS_LBTC_LABEL: &str = "bitcoin";
 
 fn internal_status(method: &str, e: impl std::fmt::Display) -> Status {
@@ -216,9 +216,9 @@ impl AssetSwap for Service {
             })
             .collect();
 
-        // The node's elementsd asset wallet (assetchan.py). Missing when
-        // assetchan.py isn't loaded (no ASSETCHAN_ASSETS) - then there is
-        // no asset wallet, and channel balances alone are the answer.
+        // The assets in the node's wallet (assetchan.py). Missing when
+        // assetchan.py isn't loaded (no ASSETCHAN_ASSETS) - then channel
+        // balances alone are the answer.
         let mut asset_wallet_lbtc_msat = 0;
         if let Ok(funds) = rpc
             .call_raw::<serde_json::Value, _>(
